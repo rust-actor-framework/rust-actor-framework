@@ -124,10 +124,10 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                     }
             ) {
                 payload_plan_arms.push(quote! {
-                    Self::#var_ident => #raf::internal::WireEncodePlan {
-                        contiguous_hint: ::core::option::Option::Some(0usize),
-                        align_target: ::core::option::Option::None,
-                    }
+                    Self::#var_ident => #raf::internal::WireEncodePlan::new(
+                        ::core::option::Option::Some(0usize),
+                        ::core::option::Option::None,
+                    )
                 });
                 payload_encode_arms.push(quote! {
                     Self::#var_ident => ::core::result::Result::Ok(#vid_expr)
@@ -446,10 +446,10 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                         }
                         None => {
                             payload_plan_arms.push(quote! {
-                                Self::#var_ident => #raf::internal::WireEncodePlan {
-                                    contiguous_hint: ::core::option::Option::Some(0usize),
-                                    align_target: ::core::option::Option::None,
-                                }
+                                Self::#var_ident => #raf::internal::WireEncodePlan::new(
+                                    ::core::option::Option::Some(0usize),
+                                    ::core::option::Option::None,
+                                )
                             });
                             payload_encode_arms.push(quote! {
                                 Self::#var_ident => ::core::result::Result::Ok(#vid_expr)
@@ -669,10 +669,10 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                         #(#plan_align_steps)*
                                         let _ = __prefix;
                                     }
-                                    #raf::internal::WireEncodePlan {
-                                        contiguous_hint: ::core::option::Option::Some(__hint),
-                                        align_target: __align,
-                                    }
+                                    #raf::internal::WireEncodePlan::new(
+                                        ::core::option::Option::Some(__hint),
+                                        __align,
+                                    )
                                 }
                             });
                             payload_encode_arms.push(quote! {
@@ -856,10 +856,10 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                         #(#plan_align_steps)*
                                         let _ = __prefix;
                                     }
-                                    #raf::internal::WireEncodePlan {
-                                        contiguous_hint: ::core::option::Option::Some(__hint),
-                                        align_target: __align,
-                                    }
+                                    #raf::internal::WireEncodePlan::new(
+                                        ::core::option::Option::Some(__hint),
+                                        __align,
+                                    )
                                 }
                             });
                             payload_encode_arms.push(quote! {
@@ -930,10 +930,10 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                 _ => quote! { Self::#var_ident },
                             };
                             payload_plan_arms.push(quote! {
-                                #value => #raf::internal::WireEncodePlan {
-                                    contiguous_hint: ::core::option::Option::Some(0usize),
-                                    align_target: ::core::option::Option::None,
-                                }
+                                #value => #raf::internal::WireEncodePlan::new(
+                                    ::core::option::Option::Some(0usize),
+                                    ::core::option::Option::None,
+                                )
                             });
                             payload_encode_arms.push(quote! {
                                 #value => ::core::result::Result::Ok(#vid_expr)

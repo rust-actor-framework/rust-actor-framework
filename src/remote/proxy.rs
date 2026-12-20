@@ -2064,8 +2064,20 @@ impl<P: Protocol> RemoteProxyRef<P> {
                 &reason,
             )));
         }
-        let mut body_buf = BytesMut::with_capacity(128);
-        let mut enc = EncodeCtx::new(pcb.system());
+        let plan = msg.remote_wire_encode_plan();
+        let effective_limit = pcb
+            .system()
+            .config()
+            .max_frame_size
+            .min(crate::constants::HARD_MAX_FRAME_SIZE);
+        let init_cap = plan
+            .exact_wincode_size
+            .or(plan.contiguous_hint)
+            .filter(|&hint| hint <= effective_limit)
+            .unwrap_or(128);
+        let mut body_buf = BytesMut::with_capacity(init_cap);
+        let mut enc =
+            EncodeCtx::new(pcb.system()).with_planned_wincode_size(plan.exact_wincode_size);
         let variant_id = (self.encode_fn)(msg, &mut body_buf, &mut enc).map_err(|err| {
             log::warn!(
                 "failed to encode remote broadcast message for `{}`: {err}",
@@ -2081,11 +2093,6 @@ impl<P: Protocol> RemoteProxyRef<P> {
             + 38
             + if has_source_node { 8 } else { 0 }
             + if has_broadcaster { 16 } else { 0 };
-        let effective_limit = pcb
-            .system()
-            .config()
-            .max_frame_size
-            .min(crate::constants::HARD_MAX_FRAME_SIZE);
         let total_wire_len = body_buf.len().saturating_add(wire_overhead);
         if total_wire_len > effective_limit {
             let err = ActorError::with_message(
@@ -2459,7 +2466,7 @@ fn encode_envelope_for_pcb_exact<P: Protocol>(
         pcb.system().config().max_frame_size,
         plan,
     );
-    let mut enc = EncodeCtx::new(pcb.system());
+    let mut enc = EncodeCtx::new(pcb.system()).with_planned_wincode_size(plan.exact_wincode_size);
     let encode_res = if is_request {
         WireFrame::encode_request_segmented_in_place(
             &mut wire_buf,
@@ -2931,7 +2938,10 @@ impl ProxyRegistry {
                                 .wrapping_sub(existing.export_gen.as_u32())
                                 as i32;
                             if gen_delta == 0 {
-                                if existing.protocol_id != P::PROTOCOL_ID {
+                                if existing.protocol_id != P::PROTOCOL_ID
+                                    || existing.protocol_version != P::PROTOCOL_VERSION
+                                    || existing.codec_id != P::CODEC_ID
+                                {
                                     return Err(ActorError::new(ErrorCode::ProtocolMismatch));
                                 }
                                 let should_promote = match &st.conn {
@@ -3098,7 +3108,10 @@ impl ProxyRegistry {
                         .wrapping_sub(existing.export_gen.as_u32())
                         as i32;
                     if gen_delta == 0 {
-                        if existing.protocol_id != P::PROTOCOL_ID {
+                        if existing.protocol_id != P::PROTOCOL_ID
+                            || existing.protocol_version != P::PROTOCOL_VERSION
+                            || existing.codec_id != P::CODEC_ID
+                        {
                             return Err(ActorError::new(ErrorCode::ProtocolMismatch));
                         }
                         existing.strong_refs.fetch_add(1, Ordering::Relaxed);
@@ -3231,7 +3244,10 @@ impl ProxyRegistry {
                         .wrapping_sub(existing.export_gen.as_u32())
                         as i32;
                     if gen_delta == 0 {
-                        if existing.protocol_id != P::PROTOCOL_ID {
+                        if existing.protocol_id != P::PROTOCOL_ID
+                            || existing.protocol_version != P::PROTOCOL_VERSION
+                            || existing.codec_id != P::CODEC_ID
+                        {
                             return Err(ActorError::new(ErrorCode::ProtocolMismatch));
                         }
                         let connecting = matches!(st.conn, ProxyConnState::Connecting { .. });
@@ -3658,7 +3674,10 @@ impl ProxyRegistry {
         let (pcb, deferred) = {
             let map = self.proxies.lock().unwrap_or_else(|p| p.into_inner());
             let pcb = map.get(&addr)?;
-            if pcb.protocol_id != P::PROTOCOL_ID {
+            if pcb.protocol_id != P::PROTOCOL_ID
+                || pcb.protocol_version != P::PROTOCOL_VERSION
+                || pcb.codec_id != P::CODEC_ID
+            {
                 return None;
             }
             let mut st = pcb.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -3946,7 +3965,7 @@ impl ReplySink for RemoteReplySink {
         let plan = (self.plan_reply)(variant_id, &*value);
         let mut wire_buf =
             prepare_outbound_wire_buf(8 + 24, 128, self.sys.config().max_frame_size, plan);
-        let mut enc = EncodeCtx::new(&self.sys);
+        let mut enc = EncodeCtx::new(&self.sys).with_planned_wincode_size(plan.exact_wincode_size);
         let encode_reply = self.encode_reply;
         match WireFrame::encode_response_ok_segmented_in_place(
             &mut wire_buf,
@@ -4604,19 +4623,13 @@ mod tests {
 
     #[test]
     fn oversized_alignment_offset_is_ignored() {
-        let plan = super::WireEncodePlan {
-            contiguous_hint: Some(8192),
-            align_target: Some((usize::MAX, 0)),
-        };
+        let plan = super::WireEncodePlan::new(Some(8192), Some((usize::MAX, 0)));
         let buf = super::prepare_outbound_wire_buf(54, 192, 65536, plan);
         assert!(buf.is_empty());
         assert!(buf.capacity() >= 54 + 8192);
 
         for hint in [65536, usize::MAX] {
-            let plan = super::WireEncodePlan {
-                contiguous_hint: Some(hint),
-                align_target: Some((12, 0)),
-            };
+            let plan = super::WireEncodePlan::new(Some(hint), Some((12, 0)));
             let buf = super::prepare_outbound_wire_buf(54, 192, 65536, plan);
             assert!(buf.is_empty());
             assert_eq!(buf.capacity(), 192);
@@ -4628,10 +4641,10 @@ mod tests {
         for frame_hdr_len in [32usize, 46, 54] {
             for body_off in [4usize, 12, 20] {
                 for src_mod in 0u8..32 {
-                    let plan = super::WireEncodePlan {
-                        contiguous_hint: Some(body_off + 8192),
-                        align_target: Some((body_off, src_mod)),
-                    };
+                    let plan = super::WireEncodePlan::new(
+                        Some(body_off + 8192),
+                        Some((body_off, src_mod)),
+                    );
                     let buf = super::prepare_outbound_wire_buf(frame_hdr_len, 192, 64 * 1024, plan);
                     assert!(buf.is_empty());
                     assert!(buf.capacity() >= frame_hdr_len + body_off + 8192);
@@ -4640,5 +4653,198 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn r4_proxy_registry_validates_protocol_version_and_codec_id() {
+        #[derive(Clone, Debug)]
+        enum EchoProtoV2 {
+            Echo(u32),
+        }
+        impl Protocol for EchoProtoV2 {
+            const WIRE_NAME: &'static str = EchoProto::WIRE_NAME;
+            const PROTOCOL_ID: ProtocolId = EchoProto::PROTOCOL_ID;
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(2);
+            const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            type BlockingMessage = Self;
+            fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(_) => Self::Echo(0),
+                }
+            }
+            fn encode_remote_variant(
+                &self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                <Self as RemoteProtocol>::encode_variant(self, dst, ctx)
+            }
+        }
+        impl RemoteProtocol for EchoProtoV2 {
+            fn encode_variant(
+                msg: &Self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                let Self::Echo(v) = msg;
+                v.wire_encode(dst, ctx)?;
+                Ok(VariantId::new(1))
+            }
+            fn decode_variant(
+                _: VariantId,
+                src: &mut &[u8],
+                ctx: &mut DecodeCtx<'_>,
+            ) -> Result<Self, ActorError> {
+                Ok(Self::Echo(u32::wire_decode(src, ctx)?))
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        enum EchoProtoWrongCodec {
+            Echo(u32),
+        }
+        impl Protocol for EchoProtoWrongCodec {
+            const WIRE_NAME: &'static str = EchoProto::WIRE_NAME;
+            const PROTOCOL_ID: ProtocolId = EchoProto::PROTOCOL_ID;
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::WINCODE_SERDE;
+            type BlockingMessage = Self;
+            fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(_) => Self::Echo(0),
+                }
+            }
+            fn encode_remote_variant(
+                &self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                <Self as RemoteProtocol>::encode_variant(self, dst, ctx)
+            }
+        }
+        impl RemoteProtocol for EchoProtoWrongCodec {
+            fn encode_variant(
+                msg: &Self,
+                dst: &mut BytesMut,
+                ctx: &mut EncodeCtx<'_>,
+            ) -> Result<VariantId, ActorError> {
+                let Self::Echo(v) = msg;
+                v.wire_encode(dst, ctx)?;
+                Ok(VariantId::new(1))
+            }
+            fn decode_variant(
+                _: VariantId,
+                src: &mut &[u8],
+                ctx: &mut DecodeCtx<'_>,
+            ) -> Result<Self, ActorError> {
+                Ok(Self::Echo(u32::wire_decode(src, ctx)?))
+            }
+        }
+
+        struct SimpleEchoActor;
+        impl Actor for SimpleEchoActor {
+            type Protocol = EchoProto;
+        }
+        impl HandlerDispatch for SimpleEchoActor {
+            const IS_SYNC: bool = true;
+            fn dispatch_sync(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                _payload: Payload<EchoProto>,
+                _reply_route: Option<RawReplyRoute>,
+            ) {
+            }
+            async fn dispatch_async(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                _payload: Payload<EchoProto>,
+                _reply_route: Option<RawReplyRoute>,
+            ) {
+            }
+        }
+
+        let srv = sys_node(81, 8100);
+        let cli = sys_node(82, 8200);
+        let ep = srv
+            .open(ListenConfig::tcp("127.0.0.1:0".parse().unwrap()))
+            .await
+            .unwrap();
+        let actor = srv.spawn_ready(SimpleEchoActor).await.unwrap();
+        srv.publish(actor.clone(), ep).await.unwrap();
+
+        let proxy = cli.remote_actor::<EchoProto>(ep.addr).await.unwrap();
+        let remote_addr = proxy.addr();
+        let proxies = cli.remote_manager().proxy_registry();
+
+        // Matching `(ProtocolId, ProtocolVersion, CodecId)` succeeds.
+        assert!(cli.find::<EchoProto>(remote_addr).is_some());
+
+        // Same `ProtocolId` with different `ProtocolVersion` or `CodecId` MUST be rejected (`R4`).
+        assert!(cli.find::<EchoProtoV2>(remote_addr).is_none());
+        assert!(cli.find::<EchoProtoWrongCodec>(remote_addr).is_none());
+
+        let conn = cli
+            .remote_manager()
+            .get_connection(srv.node_id())
+            .expect("active peer connection");
+        let wire = crate::codec::WireActorRef {
+            addr: remote_addr,
+            protocol_id: EchoProto::PROTOCOL_ID,
+            export_gen: crate::id::ExportGeneration::INITIAL,
+            endpoint: ep,
+            advertised_host: None,
+        };
+        assert_eq!(
+            proxies
+                .get_or_create_ready_proxy::<EchoProtoV2>(
+                    &cli,
+                    wire.clone(),
+                    Arc::clone(&conn),
+                    EchoProtoV2::encode_remote_variant,
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::ProtocolMismatch
+        );
+        assert_eq!(
+            proxies
+                .get_or_create_ready_proxy::<EchoProtoWrongCodec>(
+                    &cli,
+                    wire.clone(),
+                    conn,
+                    EchoProtoWrongCodec::encode_remote_variant,
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::ProtocolMismatch
+        );
+        assert_eq!(
+            proxies
+                .get_or_create_routed_proxy::<EchoProtoWrongCodec>(
+                    &cli,
+                    wire.clone(),
+                    EchoProtoWrongCodec::encode_remote_variant,
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::ProtocolMismatch
+        );
+        assert_eq!(
+            proxies
+                .get_or_create_connecting_proxy::<EchoProtoV2>(
+                    &cli,
+                    wire,
+                    EchoProtoV2::encode_remote_variant,
+                )
+                .unwrap_err()
+                .code,
+            ErrorCode::ProtocolMismatch
+        );
+
+        drop(proxy);
+        cli.shutdown().await.unwrap();
+        srv.shutdown().await.unwrap();
     }
 }

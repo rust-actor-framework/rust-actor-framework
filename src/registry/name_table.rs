@@ -38,14 +38,125 @@ struct HookSlot {
 }
 
 struct NameTableState {
-    entries: HashMap<String, NameEntry>,
+    closed: bool,
+    entries: HashMap<Arc<str>, NameEntry>,
     /// Reverse index mapping each registered actor address to all its aliases
-    /// for O(k) cleanup on termination.
-    by_addr: HashMap<ActorAddr, Vec<String>>,
+    /// for O(k) cleanup on termination (sharing a single `Arc<str>` with `entries`).
+    by_addr: HashMap<ActorAddr, Vec<Arc<str>>>,
     /// Active revocable `on_terminate` attachment per registered actor address;
     /// detached immediately when the actor's last alias is unregistered.
     hooks: HashMap<ActorAddr, HookSlot>,
     next_hook_gen: u64,
+}
+
+/// Deferred `NameTable` drop/detach payload so callers holding an outer lock
+/// (such as `ExportTable::state`) always detach termination hooks and drop
+/// strong `ActorRef<P>` handles strictly OUTSIDE every lock (`R5`).
+#[must_use]
+pub(crate) struct NameTableCleanup {
+    dropped: Option<Box<dyn Any + Send + Sync>>,
+    detached: Option<TerminateAttachment>,
+}
+
+impl NameTableCleanup {
+    #[inline]
+    pub(crate) fn run(self) {
+        if let Some(att) = self.detached {
+            att.detach();
+        }
+        drop(self.dropped);
+    }
+}
+
+/// Deferred termination-hook installation token returned by
+/// [`NameTable::insert_entry_deferred`] so `ExportTable::publish_named` can
+/// release `ExportTable::state` BEFORE calling `attach_on_terminate_handle` (`R5`).
+#[must_use]
+pub(crate) struct PendingNameHook {
+    hook_gen: Option<u64>,
+    name: Arc<str>,
+}
+
+impl PendingNameHook {
+    pub(crate) fn finish<P: Protocol>(
+        self,
+        table: &NameTable,
+        actor: &ActorRef<P>,
+    ) -> Result<(), ActorError> {
+        let addr = actor.addr();
+        let Some(expected_gen) = self.hook_gen else {
+            // Even when an earlier alias already installed the termination hook,
+            // verify the actor did not enter `on_exit` (`CLOSED_BIT`) concurrently.
+            if actor.downgrade().upgrade().is_none() {
+                if let Some(cleanup) = table.remove_if_addr_deferred(&self.name, addr) {
+                    cleanup.run();
+                }
+                return Err(ActorError::with_message(
+                    ErrorCode::UnknownActor,
+                    format!(
+                        "actor {addr} terminated while registering name `{}`",
+                        self.name
+                    ),
+                ));
+            }
+            return Ok(());
+        };
+        let weak_state: Weak<RwLock<NameTableState>> = Arc::downgrade(&table.state);
+        let fired_synchronously = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired_cb = Arc::clone(&fired_synchronously);
+        let att = actor.attach_on_terminate_handle(move |_| {
+            fired_cb.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(state_arc) = weak_state.upgrade() {
+                let dropped = remove_all_for_addr(&state_arc, addr);
+                // Drop strong ActorRefs strictly outside the lock!
+                drop(dropped);
+            }
+        });
+        if att.is_none() || fired_synchronously.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(cleanup) = table.remove_if_addr_deferred(&self.name, addr) {
+                cleanup.run();
+            }
+            return Err(ActorError::with_message(
+                ErrorCode::UnknownActor,
+                format!(
+                    "actor {addr} terminated while registering name `{}`",
+                    self.name
+                ),
+            ));
+        }
+        // Actor may have entered `on_exit` (`CLOSED_BIT` set) while `terminated_reason`
+        // is still `None`: roll back immediately instead of keeping a dead actor registered.
+        if actor.downgrade().upgrade().is_none() {
+            att.detach();
+            if let Some(cleanup) = table.remove_if_addr_deferred(&self.name, addr) {
+                cleanup.run();
+            }
+            return Err(ActorError::with_message(
+                ErrorCode::UnknownActor,
+                format!(
+                    "actor {addr} terminated while registering name `{}`",
+                    self.name
+                ),
+            ));
+        }
+        let orphan_att = {
+            let mut state = table.state.write().unwrap_or_else(|p| p.into_inner());
+            if !state.closed
+                && state.by_addr.contains_key(&addr)
+                && let Some(slot) = state.hooks.get_mut(&addr)
+                && slot.gen_id == expected_gen
+            {
+                slot.attachment = Some(att);
+                None
+            } else {
+                Some(att)
+            }
+        };
+        if let Some(orphan) = orphan_att {
+            orphan.detach();
+        }
+        Ok(())
+    }
 }
 
 /// Strong-referenced single-namespace name registry shared across an [`crate::ActorSystem`].
@@ -57,6 +168,7 @@ impl NameTable {
     pub(crate) fn new() -> Self {
         Self {
             state: Arc::new(RwLock::new(NameTableState {
+                closed: false,
                 entries: HashMap::new(),
                 by_addr: HashMap::new(),
                 hooks: HashMap::new(),
@@ -84,104 +196,93 @@ impl NameTable {
         actor: ActorRef<P>,
         exported: bool,
     ) -> Result<(), ActorError> {
+        let pending = self.insert_entry_deferred(name, actor.clone(), exported)?;
+        pending.finish(self, &actor)
+    }
+
+    /// Inserts the entry under `self.state` without calling
+    /// `attach_on_terminate_handle`, returning a [`PendingNameHook`] that the
+    /// caller MUST finalize via [`PendingNameHook::finish`] strictly outside
+    /// any outer lock (`ExportTable::state`, `R5`).
+    pub(crate) fn insert_entry_deferred<P: Protocol>(
+        &self,
+        name: String,
+        actor: ActorRef<P>,
+        exported: bool,
+    ) -> Result<PendingNameHook, ActorError> {
         let addr = actor.addr();
+        let key: Arc<str> = Arc::from(name);
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        if state.closed {
+            return Err(ActorError::new(ErrorCode::ActorSystemShutdown));
+        }
         if actor.downgrade().upgrade().is_none() {
             return Err(ActorError::with_message(
                 ErrorCode::UnknownActor,
-                format!("cannot register name `{name}` for already-terminated actor {addr}"),
+                format!("cannot register name `{key}` for already-terminated actor {addr}"),
             ));
         }
-        let hook_gen_to_install: Option<u64> = {
-            let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
-            if let Some(existing) = state.entries.get(&name) {
-                if existing.addr != addr {
-                    return Err(ActorError::with_message(
-                        ErrorCode::AlreadyRegistered,
-                        format!(
-                            "name `{name}` is already registered to actor {}",
-                            existing.addr
-                        ),
-                    ));
-                }
-                // Same actor re-registering the same name:
-                // - Local register on an already-exported name keeps `exported = true` (no downgrade).
-                // - Remote publish_named on an existing local name upgrades to `exported = true`
-                //   or reports AlreadyPublished if already exported.
-                if exported && existing.exported {
-                    return Err(ActorError::with_message(
-                        ErrorCode::AlreadyPublished,
-                        format!("name `{name}` is already published"),
-                    ));
-                }
-                if exported && let Some(entry) = state.entries.get_mut(&name) {
-                    entry.exported = true;
-                }
-                return Ok(());
-            }
-
-            let install_gen = if !state.hooks.contains_key(&addr) {
-                state.next_hook_gen = state.next_hook_gen.wrapping_add(1).max(1);
-                let gen_id = state.next_hook_gen;
-                state.hooks.insert(
-                    addr,
-                    HookSlot {
-                        gen_id,
-                        attachment: None,
-                    },
-                );
-                Some(gen_id)
-            } else {
-                None
-            };
-            state.entries.insert(
-                name.clone(),
-                NameEntry {
-                    addr,
-                    protocol_id: P::PROTOCOL_ID,
-                    strong_ref: Box::new(actor.clone()),
-                    exported,
-                },
-            );
-            state.by_addr.entry(addr).or_default().push(name.clone());
-            install_gen
-        };
-
-        if let Some(expected_gen) = hook_gen_to_install {
-            let weak_state: Weak<RwLock<NameTableState>> = Arc::downgrade(&self.state);
-            let fired_synchronously = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let fired_cb = Arc::clone(&fired_synchronously);
-            let att = actor.attach_on_terminate_handle(move |_| {
-                fired_cb.store(true, std::sync::atomic::Ordering::Release);
-                if let Some(state_arc) = weak_state.upgrade() {
-                    let dropped = remove_all_for_addr(&state_arc, addr);
-                    // Drop strong ActorRefs strictly outside the lock!
-                    drop(dropped);
-                }
-            });
-            if att.is_none() || fired_synchronously.load(std::sync::atomic::Ordering::Acquire) {
+        if let Some(existing) = state.entries.get(key.as_ref()) {
+            if existing.addr != addr {
                 return Err(ActorError::with_message(
-                    ErrorCode::UnknownActor,
-                    format!("actor {addr} terminated while registering name `{name}`"),
+                    ErrorCode::AlreadyRegistered,
+                    format!(
+                        "name `{key}` is already registered to actor {}",
+                        existing.addr
+                    ),
                 ));
             }
-            let orphan_att = {
-                let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
-                if state.by_addr.contains_key(&addr)
-                    && let Some(slot) = state.hooks.get_mut(&addr)
-                    && slot.gen_id == expected_gen
-                {
-                    slot.attachment = Some(att);
-                    None
-                } else {
-                    Some(att)
-                }
-            };
-            if let Some(orphan) = orphan_att {
-                orphan.detach();
+            // Same actor re-registering the same name:
+            // - Local register on an already-exported name keeps `exported = true` (no downgrade).
+            // - Remote publish_named on an existing local name upgrades to `exported = true`
+            //   or reports AlreadyPublished if already exported.
+            if exported && existing.exported {
+                return Err(ActorError::with_message(
+                    ErrorCode::AlreadyPublished,
+                    format!("name `{key}` is already published"),
+                ));
             }
+            if exported && let Some(entry) = state.entries.get_mut(key.as_ref()) {
+                entry.exported = true;
+            }
+            return Ok(PendingNameHook {
+                hook_gen: None,
+                name: key,
+            });
         }
 
-        Ok(())
+        let install_gen = if !state.hooks.contains_key(&addr) {
+            state.next_hook_gen = state.next_hook_gen.wrapping_add(1).max(1);
+            let gen_id = state.next_hook_gen;
+            state.hooks.insert(
+                addr,
+                HookSlot {
+                    gen_id,
+                    attachment: None,
+                },
+            );
+            Some(gen_id)
+        } else {
+            None
+        };
+        state.entries.insert(
+            Arc::clone(&key),
+            NameEntry {
+                addr,
+                protocol_id: P::PROTOCOL_ID,
+                strong_ref: Box::new(actor),
+                exported,
+            },
+        );
+        state
+            .by_addr
+            .entry(addr)
+            .or_default()
+            .push(Arc::clone(&key));
+        Ok(PendingNameHook {
+            hook_gen: install_gen,
+            name: key,
+        })
     }
 
     /// Removes a local private (`exported == false`) name from the table.
@@ -189,7 +290,7 @@ impl NameTable {
     /// Rejects `exported == true` entries to prevent accidental unpublishing
     /// of remote services (SPEC §10.1 / Q78).
     pub(crate) fn unregister(&self, name: &str) -> Result<(), ActorError> {
-        let (dropped, detached) = {
+        let cleanup = {
             let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
             let Some(entry) = state.entries.get(name) else {
                 return Err(ActorError::with_message(
@@ -207,43 +308,101 @@ impl NameTable {
             }
             let removed = state.entries.remove(name).expect("entry verified present");
             let det = remove_alias_from_index(&mut state, removed.addr, name);
-            (removed.strong_ref, det)
+            NameTableCleanup {
+                dropped: Some(removed.strong_ref),
+                detached: det,
+            }
         };
         // CRITICAL: Detach hook and drop strong `ActorRef<P>` strictly outside the lock
         // to prevent re-entrancy deadlock if dropping triggers `Unreachable` -> `on_terminate`.
-        if let Some(att) = detached {
-            att.detach();
-        }
-        drop(dropped);
+        cleanup.run();
         Ok(())
+    }
+
+    /// Removes a remotely exported (`exported == true`) name, deferring hook
+    /// detachment and strong-ref drop to the returned [`NameTableCleanup`] (`R5`).
+    #[allow(dead_code)]
+    pub(crate) fn remove_exported_deferred(
+        &self,
+        name: &str,
+    ) -> Result<(ActorAddr, NameTableCleanup), ActorError> {
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = state.entries.get(name) else {
+            return Err(ActorError::with_message(
+                ErrorCode::ActorNotExported,
+                format!("no remotely exported actor under name `{name}`"),
+            ));
+        };
+        if !entry.exported {
+            return Err(ActorError::with_message(
+                ErrorCode::ActorNotExported,
+                format!("name `{name}` is locally registered but not remotely exported"),
+            ));
+        }
+        let removed = state.entries.remove(name).expect("entry verified present");
+        let det = remove_alias_from_index(&mut state, removed.addr, name);
+        Ok((
+            removed.addr,
+            NameTableCleanup {
+                dropped: Some(removed.strong_ref),
+                detached: det,
+            },
+        ))
     }
 
     /// Removes a remotely exported (`exported == true`) name (used by S22 `unpublish_named`).
     #[allow(dead_code)]
     pub(crate) fn remove_exported(&self, name: &str) -> Result<ActorAddr, ActorError> {
-        let (addr, dropped, detached) = {
-            let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
-            let Some(entry) = state.entries.get(name) else {
-                return Err(ActorError::with_message(
-                    ErrorCode::ActorNotExported,
-                    format!("no remotely exported actor under name `{name}`"),
-                ));
-            };
-            if !entry.exported {
-                return Err(ActorError::with_message(
-                    ErrorCode::ActorNotExported,
-                    format!("name `{name}` is locally registered but not remotely exported"),
-                ));
-            }
-            let removed = state.entries.remove(name).expect("entry verified present");
-            let det = remove_alias_from_index(&mut state, removed.addr, name);
-            (removed.addr, removed.strong_ref, det)
-        };
-        if let Some(att) = detached {
-            att.detach();
-        }
-        drop(dropped);
+        let (addr, cleanup) = self.remove_exported_deferred(name)?;
+        cleanup.run();
         Ok(addr)
+    }
+
+    /// Removes a remotely exported (`exported == true`) name ONLY if it is
+    /// still bound to `expected_addr`, deferring hook detach and strong-ref drop (`R5`).
+    #[allow(dead_code)]
+    pub(crate) fn remove_exported_if_addr_deferred(
+        &self,
+        name: &str,
+        expected_addr: ActorAddr,
+    ) -> Option<NameTableCleanup> {
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        let matches = state
+            .entries
+            .get(name)
+            .is_some_and(|e| e.exported && e.addr == expected_addr);
+        if !matches {
+            return None;
+        }
+        let removed = state.entries.remove(name).expect("entry verified present");
+        let det = remove_alias_from_index(&mut state, removed.addr, name);
+        Some(NameTableCleanup {
+            dropped: Some(removed.strong_ref),
+            detached: det,
+        })
+    }
+
+    /// Removes any entry (local or exported) bound to `expected_addr` (used for
+    /// immediate rollback when an actor enters `on_exit` mid-registration).
+    fn remove_if_addr_deferred(
+        &self,
+        name: &str,
+        expected_addr: ActorAddr,
+    ) -> Option<NameTableCleanup> {
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        let matches = state
+            .entries
+            .get(name)
+            .is_some_and(|e| e.addr == expected_addr);
+        if !matches {
+            return None;
+        }
+        let removed = state.entries.remove(name).expect("entry verified present");
+        let det = remove_alias_from_index(&mut state, removed.addr, name);
+        Some(NameTableCleanup {
+            dropped: Some(removed.strong_ref),
+            detached: det,
+        })
     }
 
     /// Removes a remotely exported (`exported == true`) name ONLY if it is
@@ -251,24 +410,12 @@ impl NameTable {
     /// cleanup from deleting a concurrently re-published actor's binding.
     #[allow(dead_code)]
     pub(crate) fn remove_exported_if_addr(&self, name: &str, expected_addr: ActorAddr) -> bool {
-        let removed_pair = {
-            let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
-            let matches = state
-                .entries
-                .get(name)
-                .is_some_and(|e| e.exported && e.addr == expected_addr);
-            if !matches {
-                return false;
-            }
-            let removed = state.entries.remove(name).expect("entry verified present");
-            let det = remove_alias_from_index(&mut state, removed.addr, name);
-            (removed.strong_ref, det)
-        };
-        if let Some(att) = removed_pair.1 {
-            att.detach();
+        if let Some(cleanup) = self.remove_exported_if_addr_deferred(name, expected_addr) {
+            cleanup.run();
+            true
+        } else {
+            false
         }
-        drop(removed_pair.0);
-        true
     }
 
     /// Looks up a named actor (sees BOTH local and exported entries) and
@@ -300,10 +447,12 @@ impl NameTable {
         Ok(Some(cloned))
     }
 
-    /// Clears all remaining entries (detaching hooks and dropping strong refs strictly outside the lock).
+    /// Permanently closes the table and clears all remaining entries (detaching
+    /// hooks and dropping strong refs strictly outside the lock).
     pub(crate) fn clear_all(&self) {
         let (dropped, detached): (Vec<Box<dyn Any + Send + Sync>>, Vec<TerminateAttachment>) = {
             let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+            state.closed = true;
             state.by_addr.clear();
             let det = state
                 .hooks
@@ -340,7 +489,7 @@ fn remove_alias_from_index(
     name: &str,
 ) -> Option<TerminateAttachment> {
     if let Some(names) = state.by_addr.get_mut(&addr) {
-        if let Some(pos) = names.iter().position(|n| n == name) {
+        if let Some(pos) = names.iter().position(|n| n.as_ref() == name) {
             names.swap_remove(pos);
         }
         if names.is_empty() {
@@ -362,7 +511,7 @@ fn remove_all_for_addr(
     };
     let mut dropped = Vec::with_capacity(aliases.len());
     for alias in aliases {
-        if let Some(entry) = state.entries.remove(&alias) {
+        if let Some(entry) = state.entries.remove(alias.as_ref()) {
             dropped.push(entry.strong_ref);
         }
     }
@@ -449,10 +598,40 @@ mod tests {
         table.unregister("a2").unwrap();
         assert_eq!(hdr.on_terminate_len(), 0);
 
-        // `clear_all()` also detaches every hook cleanly.
+        // `clear_all()` also detaches every hook cleanly and seals the table (`R3`).
         table.register("b1".to_owned(), actor_ref.clone()).unwrap();
         assert_eq!(hdr.on_terminate_len(), 1);
         table.clear_all();
+        assert_eq!(hdr.on_terminate_len(), 0);
+        assert_eq!(
+            table
+                .register("post-shutdown".to_owned(), actor_ref.clone())
+                .unwrap_err()
+                .code,
+            ErrorCode::ActorSystemShutdown
+        );
+        assert_eq!(hdr.on_terminate_len(), 0);
+    }
+
+    #[test]
+    fn r2_name_table_rejects_closed_actor_in_on_exit_without_leaking_entry() {
+        let table = NameTable::new();
+        let addr = ActorAddr::new(NodeId(1), ActorId(102));
+        let (strong, anchor) =
+            HostAnchor::<DummyProto, ()>::allocate(addr, None, WakeSlot::new_async(), ());
+        let actor_ref = ActorRef::from_local(strong);
+        let hdr = actor_ref.local_weak_header();
+
+        // Simulate `on_exit` window: `CLOSED_BIT` set (`upgrade() == None`) while
+        // `terminated_reason` is still `None` (before `notify_terminated()`).
+        anchor.header().mark_closed();
+        assert!(actor_ref.downgrade().upgrade().is_none());
+
+        let err = table
+            .register("during-exit".to_owned(), actor_ref.clone())
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnknownActor);
+        assert!(table.lookup::<DummyProto>("during-exit").unwrap().is_none());
         assert_eq!(hdr.on_terminate_len(), 0);
     }
 }

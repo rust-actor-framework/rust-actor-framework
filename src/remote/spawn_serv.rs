@@ -229,15 +229,23 @@ struct RegisteredFactory {
     spawn_fn: ErasedFactoryFn,
 }
 
+struct FactoryRegistryState {
+    closed: bool,
+    factories: HashMap<String, RegisteredFactory>,
+}
+
 /// Per-node actor factory registry (separate from actor instance `NameTable`).
 pub(crate) struct FactoryRegistry {
-    factories: Mutex<HashMap<String, RegisteredFactory>>,
+    state: Mutex<FactoryRegistryState>,
 }
 
 impl FactoryRegistry {
     pub(crate) fn new() -> Self {
         Self {
-            factories: Mutex::new(HashMap::new()),
+            state: Mutex::new(FactoryRegistryState {
+                closed: false,
+                factories: HashMap::new(),
+            }),
         }
     }
 
@@ -316,14 +324,17 @@ impl FactoryRegistry {
             spawn_fn,
         };
 
-        let mut map = self.factories.lock().unwrap_or_else(|p| p.into_inner());
-        if !allow_replace && map.contains_key(&name) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.closed {
+            return Err(ActorError::new(ErrorCode::ActorSystemShutdown));
+        }
+        if !allow_replace && st.factories.contains_key(&name) {
             return Err(ActorError::with_message(
                 ErrorCode::AlreadyRegistered,
                 format!("factory `{name}` is already registered; use replace_factory to overwrite"),
             ));
         }
-        map.insert(name, entry);
+        st.factories.insert(name, entry);
         Ok(())
     }
 
@@ -337,8 +348,8 @@ impl FactoryRegistry {
         reply_ver: ProtocolVersion,
         reply_codec: CodecId,
     ) -> Result<ErasedFactoryFn, ActorError> {
-        let map = self.factories.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = map.get(name) else {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = st.factories.get(name) else {
             return Err(ActorError::with_message(
                 ErrorCode::UnknownActor,
                 format!("unknown actor factory `{name}`"),
@@ -377,10 +388,12 @@ impl FactoryRegistry {
     }
 
     pub(crate) fn clear_all(&self) {
-        self.factories
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        let dropped: Vec<RegisteredFactory> = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.closed = true;
+            st.factories.drain().map(|(_, v)| v).collect()
+        };
+        drop(dropped);
     }
 }
 
@@ -2789,5 +2802,25 @@ mod tests {
         srv_early.shutdown().await.unwrap();
         sys1.shutdown().await.unwrap();
         sys2.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn r3_factory_registry_clear_all_seals_against_late_registration() {
+        let reg = super::FactoryRegistry::new();
+        reg.clear_all();
+        let err = reg
+            .register::<CounterArgs, CounterActor, _>(
+                "late_factory".to_owned(),
+                |args| {
+                    Ok(CounterActor {
+                        val: args.base,
+                        gate: None,
+                    })
+                },
+                crate::config::FactoryOptions::default(),
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ActorSystemShutdown);
     }
 }

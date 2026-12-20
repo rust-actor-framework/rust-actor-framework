@@ -839,20 +839,6 @@ impl ControlBlockHeader {
         self.requester.get().cloned()
     }
 
-    /// Returns (lazily initializing on first request) this actor's [`LocalRequesterCell`].
-    #[inline]
-    pub(crate) fn get_or_init_requester(&self, system: &ActorSystem) -> &LocalRequesterCell {
-        self.requester
-            .get_or_init(|| {
-                Arc::new(LocalRequesterCell::new(
-                    system.node_id(),
-                    system.config().max_user_pending_requests_per_endpoint,
-                    Arc::clone(system.pending_quota()),
-                ))
-            })
-            .as_ref()
-    }
-
     /// Cancels all pending requests if a requester cell was ever initialized.
     #[inline]
     pub(crate) fn cancel_all_pending(&self) {
@@ -1176,10 +1162,32 @@ impl LocalWeakHeader {
         self.header().requester_arc()
     }
 
-    /// Lazily initializes and returns this actor's [`LocalRequesterCell`].
+    /// Lazily initializes and returns this actor's [`LocalRequesterCell`],
+    /// recording the actor in `EndpointDirectory::active_requesters` on first
+    /// initialization (`P3`).
     #[inline]
     pub(crate) fn get_or_init_requester(&self, system: &ActorSystem) -> &LocalRequesterCell {
-        self.header().get_or_init_requester(system)
+        let header = self.header();
+        if let Some(existing) = header.requester.get() {
+            return existing.as_ref();
+        }
+        let mut initialized = false;
+        let arc = header.requester.get_or_init(|| {
+            initialized = true;
+            Arc::new(LocalRequesterCell::new(
+                system.node_id(),
+                system.config().max_user_pending_requests_per_endpoint,
+                Arc::clone(system.pending_quota()),
+            ))
+        });
+        if initialized {
+            system.endpoint_dir().register_active_requester(
+                header.addr.actor_id,
+                self.clone(),
+                Arc::clone(arc),
+            );
+        }
+        arc.as_ref()
     }
 
     /// Raw control-block memory address used to enforce strict total lock order

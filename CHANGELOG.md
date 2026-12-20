@@ -16,9 +16,23 @@ The initial public GitHub and crates.io release is `0.3.0`.
   - Added opt-in zero-copy trailing `Bytes >= 16 KiB` segmented unicast framing (`WincodePayload::MAY_DETACH_TAIL`, `detached_tail_len`, `encode_detached_prefix`, and `WincodeCodec::encode_detached_tail`), enabled out of the box for top-level `Bytes` and matching `raf_binary` TCP/mTLS throughput on `borrowed` 1 MB payloads.
   - Optimized `SerdeWincodeCodec` in 100% safe Rust by caching remaining frame byte budget, adding adaptive ZST-safe first-element sequence/map pre-reservation capped at `256 KiB` to prevent memory amplification on sparse collections, and routing scalar/slice reads and writes directly through `wire_buf`, cutting 1 MiB bulk microbenchmark latency by ~41% and eliminating ~26–41 reallocations per 1 MiB RPC.
 - Restored and extended `raf_binary` bulk fixed-array fast paths on both decode (`WireDecode::DIRECT_VARIANT_SIZE` and `FixedBufReader::take_bytes` delegating to `wire_decode_fixed_array`) and little-endian cursor encode (`WireEncode::wire_encode_fixed_slice` / `FixedBufWriter::put_native_slice`), and added `benches/fixed_arrays.rs`.
+- Polished codec hot paths without changing any wire formats:
+  - Carried `WireEncodePlan::exact_wincode_size` through `EncodeCtx` so outbound `WincodeCodec::encode` avoids a second `O(N)` `wincode::serialized_size` pass on variable-width collections (such as `Vec<String>`), and made `WincodeCodec::encode_detached_tail` unconditionally verify zero-size prefixes through `wire_buf::write_wincode_exact`.
+  - Routed `SerdeWincodeCodec` enum variant tag decoding directly through `wire_buf::get_u32_le`.
+- Scaled local and remote registry hot paths with zero new `unsafe` code:
+  - Added a per-thread 8-slot `(system_uid, TypeId)` verification cache in `ActorSystem::register_protocol` so repeated `find` / `lookup` / `spawn` calls bypass the global `protocol_registry` `RwLock` and utilize `EndpointDirectory`'s 64 shards.
+  - Added a 16-shard cache-padded `hot_targets` dispatch mirror, leaf-locked `WatcherIndex` with `O(K_peer)` `by_peer` disconnect cleanup, and `O(K_ep)` `actors_by_endpoint` indexing in `ExportTable`.
+  - Indexed active requesting endpoints lazily in `EndpointDirectory::active_requesters` so peer disconnects and shutdowns sweep `O(K_active_requesters)` instead of scanning all 64 shards across passive actors.
+  - Shared a single `Arc<str>` across `NameTable` keys and per-actor alias indices, and eliminated temporary `String` allocations and response buffer over/under-allocation in `RegistryServ`.
 
 ### Fixed
 - Tightened the fixed-layout `HashMap` / `BTreeMap` fast-path condition to require both key and value wire widths to be non-zero (`kf > 0 && vf > 0`), ensuring mixed non-zero/ZST maps always enforce RAF's cumulative zero-byte work budget.
+- Fixed five registry edge cases with deterministic regression coverage:
+  - `ExportTable::lookup_named` on `NodeId` lookups now returns the named alias's actual bound `AdvertisedEndpoint` and matching `advertised_host` instead of shadowing them with the actor's primary endpoint.
+  - `ExportTable::publish_*` and `NameTable::insert_entry*` now re-verify `upgrade().is_some()` inside the write lock and roll back newly added bindings on concurrent `on_exit` (`CLOSED_BIT`) transitions, preventing stale bindings from blocking replacement actors.
+  - Sealed `NameTable`, `ExportTable`, and `FactoryRegistry` on `clear_all()`, re-checked `is_shutting_down()` inside `ExportTable` write locks, and rejected foreign-system handles in `ActorSystem::register` after protocol registration.
+  - Verified `(ProtocolId, ProtocolVersion, CodecId)` in `ProxyRegistry::{find, get_or_create_ready_proxy, get_or_create_routed_proxy, get_or_create_connecting_proxy}` to reject same-`WIRE_NAME` version or codec mismatches.
+  - Deferred `NameTable` termination-hook installation, hook detachment, and strong `ActorRef` drops strictly outside `ExportTable::state` write locks.
 
 ## [0.3.1] - 2026-12-19
 

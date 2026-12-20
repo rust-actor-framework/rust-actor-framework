@@ -53,6 +53,22 @@ pub struct WireEncodePlan {
     /// Optional `(body_offset, src_ptr_mod_32)` alignment target when the
     /// payload contains a copied bulk little-endian primitive slice `>= 8 KiB`.
     pub align_target: Option<(usize, u8)>,
+    /// Exact total `wincode::serialized_size` already computed by
+    /// `WincodeCodec::encode_plan`, carried through the top-level outbound
+    /// `EncodeCtx` so `WincodeCodec::encode` avoids a second O(N) walk on
+    /// variable-width collections (such as `Vec<String>`).
+    pub exact_wincode_size: Option<usize>,
+}
+
+impl WireEncodePlan {
+    #[inline]
+    pub const fn new(contiguous_hint: Option<usize>, align_target: Option<(usize, u8)>) -> Self {
+        Self {
+            contiguous_hint,
+            align_target,
+            exact_wincode_size: None,
+        }
+    }
 }
 
 /// High flag bit (`0x80`) in [`WireActorRef`]'s transport byte indicating an
@@ -450,6 +466,7 @@ pub struct EncodeCtx<'a> {
     // Only the current frame owns a tail. A borrowed slot follows a scoped
     // encoder onto another thread without growing the standalone context.
     detached_tail: Option<&'a mut Option<(Bytes, usize)>>,
+    planned_wincode_size: Option<usize>,
     remaining_elements: usize,
     remaining_zst_elements: u16,
     remaining_actor_refs: u16,
@@ -539,6 +556,7 @@ impl<'a> EncodeCtx<'a> {
             frame_start: 0,
             depth: 0,
             detached_tail: None,
+            planned_wincode_size: None,
             remaining_elements: MAX_COLLECTION_LEN,
             remaining_zst_elements: MAX_ZST_ELEMENTS_PER_DECODE as u16,
             remaining_actor_refs: MAX_ACTOR_REFS_PER_DECODE as u16,
@@ -546,11 +564,26 @@ impl<'a> EncodeCtx<'a> {
         }
     }
 
+    /// Attaches an exact precomputed `wincode::serialized_size` from the
+    /// outbound frame plan so top-level `WincodeCodec::encode` avoids walking
+    /// variable-width collections twice.
+    #[inline]
+    pub(crate) const fn with_planned_wincode_size(mut self, size: Option<usize>) -> Self {
+        self.planned_wincode_size = size;
+        self
+    }
+
+    /// Consumes the precomputed top-level wincode size, if present.
+    #[inline]
+    pub(crate) fn take_planned_wincode_size(&mut self) -> Option<usize> {
+        self.planned_wincode_size.take()
+    }
+
     /// Start a fresh accounting scope. Nested encoding, error and unwind
     /// cannot alter the parent context or consume another frame's tail.
     #[inline]
     pub(crate) fn for_frame<'frame>(
-        &'frame self,
+        &'frame mut self,
         start: usize,
         tail: Option<&'frame mut Option<(Bytes, usize)>>,
     ) -> EncodeCtx<'frame> {
@@ -560,6 +593,7 @@ impl<'a> EncodeCtx<'a> {
             frame_start: start,
             depth: 0,
             detached_tail: tail,
+            planned_wincode_size: self.planned_wincode_size.take(),
             remaining_elements: MAX_COLLECTION_LEN,
             remaining_zst_elements: MAX_ZST_ELEMENTS_PER_DECODE as u16,
             remaining_actor_refs: MAX_ACTOR_REFS_PER_DECODE as u16,

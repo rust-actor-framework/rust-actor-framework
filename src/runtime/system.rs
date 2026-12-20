@@ -57,6 +57,21 @@ use crate::runtime::timing_wheel::ShardedWheelClock;
 const SYS_RUNNING: u8 = 0;
 const SYS_DRAINING: u8 = 1;
 pub(crate) const SYS_SHUTDOWN: u8 = 2;
+
+static NEXT_SYSTEM_UID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_system_uid() -> u64 {
+    NEXT_SYSTEM_UID.fetch_add(1, Ordering::Relaxed)
+}
+
+thread_local! {
+    /// Lock-free 8-slot thread-local ring cache of verified `(system_uid, TypeId)`
+    /// entries avoiding global `protocol_registry` `RwLock` contention on repeated
+    /// `find::<P>` / `lookup::<P>` / `spawn` calls (`P1`).
+    static VERIFIED_PROTOCOLS: std::cell::RefCell<([(u64, std::any::TypeId); 8], usize)> =
+        const { std::cell::RefCell::new(([(0, std::any::TypeId::of::<()>()); 8], 0)) };
+}
 /// High bit in `ActorSystemInner::external_owners` set atomically when the
 /// last external owner drops (`1 -> SEALED_BIT`), permanently preventing
 /// `ctx.system().clone()` from resurrecting external ownership (`0 -> 1`).
@@ -237,6 +252,9 @@ pub(crate) struct ActorSystemInner {
     io_tasks_empty_notify: Notify,
     #[cfg(feature = "io")]
     next_io_task_id: AtomicU64,
+    /// Monotonic process-unique ID (never reused across drop/realloc) used as
+    /// the ABA-free key for the thread-local verified-protocol cache (`P1`).
+    system_uid: u64,
     blocking_threads: Mutex<BlockingThreadRegistry>,
     active_scoped_parkers: Mutex<ScopedParkerRegistry>,
     detached: DetachedRegistry,
@@ -746,6 +764,7 @@ impl ActorSystem {
                 io_tasks_empty_notify: Notify::new(),
                 #[cfg(feature = "io")]
                 next_io_task_id: AtomicU64::new(1),
+                system_uid: next_system_uid(),
                 blocking_threads: Mutex::new(BlockingThreadRegistry::default()),
                 active_scoped_parkers: Mutex::new(ScopedParkerRegistry::default()),
                 detached: DetachedRegistry::new(),
@@ -821,7 +840,15 @@ impl ActorSystem {
     /// Validates and records `P::PROTOCOL_ID -> P::WIRE_NAME` in the node-wide
     /// `ProtocolRegistry`, rejecting 64-bit `ProtocolId` hash collisions across
     /// distinct protocol wire names with [`ErrorCode::AlreadyRegistered`].
+    ///
+    /// Uses an 8-slot lock-free thread-local cache keyed by `(system_uid, TypeId)`
+    /// so repeated `find::<P>` / `lookup::<P>` / `spawn` calls never contend on
+    /// the global `protocol_registry` `RwLock` (`P1`).
     pub(crate) fn register_protocol<P: Protocol>(&self) -> Result<(), ActorError> {
+        let cache_key = (self.inner.system_uid, std::any::TypeId::of::<P>());
+        if VERIFIED_PROTOCOLS.with(|cell| cell.borrow().0.contains(&cache_key)) {
+            return Ok(());
+        }
         let id = P::PROTOCOL_ID;
         let name = P::WIRE_NAME;
         // Generic `BroadcastMessage<P>` shares the static `WIRE_NAME` across all `P`;
@@ -837,6 +864,14 @@ impl ActorSystem {
                 || existing.0 == name)
                 && existing.1 == extra
         };
+        let record_cached = || {
+            VERIFIED_PROTOCOLS.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                let slot = cache.1 & 7;
+                cache.0[slot] = cache_key;
+                cache.1 = cache.1.wrapping_add(1);
+            });
+        };
         {
             let read = self
                 .inner
@@ -845,6 +880,8 @@ impl ActorSystem {
                 .unwrap_or_else(|p| p.into_inner());
             if let Some(&existing) = read.get(&id) {
                 if same_entry(existing) {
+                    drop(read);
+                    record_cached();
                     return Ok(());
                 }
                 return Err(protocol_collision_error(
@@ -863,6 +900,8 @@ impl ActorSystem {
             std::collections::hash_map::Entry::Occupied(entry) => {
                 let existing = *entry.get();
                 if same_entry(existing) {
+                    drop(write);
+                    record_cached();
                     Ok(())
                 } else {
                     Err(protocol_collision_error(
@@ -874,6 +913,8 @@ impl ActorSystem {
             }
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert((name, extra));
+                drop(write);
+                record_cached();
                 Ok(())
             }
         }
@@ -1586,6 +1627,17 @@ impl ActorSystem {
             return Err(ActorError::new(ErrorCode::ActorSystemShutdown));
         }
         self.register_protocol::<P>()?;
+        if let Some(owner) = actor.owner_system()
+            && owner.identity_key() != self.identity_key()
+        {
+            return Err(ActorError::with_message(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "cannot register actor {} owned by a different ActorSystem",
+                    actor.addr()
+                ),
+            ));
+        }
         self.inner.name_table.register(name.into(), actor)
     }
 
@@ -2987,5 +3039,251 @@ mod tests {
             elapsed < timeout * 3,
             "R06: shutdown with timeout={timeout:?} took {elapsed:?} (must stay within total shutdown budget)"
         );
+    }
+
+    #[tokio::test]
+    async fn p1_register_protocol_tls_cache_isolates_systems_and_detects_collisions() {
+        use crate::id::{CodecId, ProtocolId, ProtocolVersion};
+        use crate::protocol::{Payload, Protocol, stable_protocol_id};
+        use crate::request::promise::RawReplyRoute;
+
+        const SHARED_ID: ProtocolId = stable_protocol_id("raf.test.p1.shared_id_A");
+
+        struct ProtoA;
+        impl Protocol for ProtoA {
+            const WIRE_NAME: &'static str = "raf.test.p1.shared_id_A";
+            const PROTOCOL_ID: ProtocolId = SHARED_ID;
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            type BlockingMessage = Self;
+            fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(_) => Self,
+                }
+            }
+        }
+
+        struct ProtoACollision;
+        impl Protocol for ProtoACollision {
+            const WIRE_NAME: &'static str = "raf.test.p1.colliding_different_name";
+            const PROTOCOL_ID: ProtocolId = SHARED_ID;
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            type BlockingMessage = Self;
+            fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(_) => Self,
+                }
+            }
+        }
+
+        let sys1 = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let sys2 = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+
+        // First call populates both `protocol_registry` and TLS cache; second hits TLS cache.
+        sys1.register_protocol::<ProtoA>().unwrap();
+        sys1.register_protocol::<ProtoA>().unwrap();
+
+        // Collision on `sys1` MUST always fail (never bypassed by TLS cache).
+        assert_eq!(
+            sys1.register_protocol::<ProtoACollision>()
+                .unwrap_err()
+                .code,
+            ErrorCode::AlreadyRegistered
+        );
+
+        // Distinct `ActorSystem` (`sys2`) has a distinct `system_uid`, so it can register
+        // `ProtoACollision` cleanly while rejecting `ProtoA` afterwards!
+        sys2.register_protocol::<ProtoACollision>().unwrap();
+        sys2.register_protocol::<ProtoACollision>().unwrap();
+        assert_eq!(
+            sys2.register_protocol::<ProtoA>().unwrap_err().code,
+            ErrorCode::AlreadyRegistered
+        );
+
+        // `sys1` still resolves `ProtoA` via cache and rejects `ProtoACollision`.
+        sys1.register_protocol::<ProtoA>().unwrap();
+        assert_eq!(
+            sys1.register_protocol::<ProtoACollision>()
+                .unwrap_err()
+                .code,
+            ErrorCode::AlreadyRegistered
+        );
+
+        sys1.shutdown().await.unwrap();
+        sys2.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn r3_register_rejects_foreign_system_actor_and_p3_tracks_only_active_requesters() {
+        use crate::actor::{Actor, Context, HandlerDispatch};
+        use crate::id::{CodecId, ProtocolId, ProtocolVersion, VariantId};
+        use crate::protocol::{Payload, Protocol, RequestMessage, stable_protocol_id};
+        use crate::request::promise::{RawReplyRoute, ResponsePromise};
+
+        #[derive(Debug)]
+        struct PingReq(u32);
+
+        #[derive(Debug)]
+        enum MiniProto {
+            Ping(PingReq),
+            RunReq(ActorRef<MiniProto>),
+        }
+
+        impl Protocol for MiniProto {
+            const WIRE_NAME: &'static str = "raf.test.r3_p3.mini";
+            const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            type BlockingMessage = Self;
+            fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(_) => Self::Ping(PingReq(0)),
+                }
+            }
+        }
+
+        impl RequestMessage<MiniProto> for PingReq {
+            type Reply = u32;
+            const VARIANT_ID: VariantId = VariantId::new(1);
+            fn into_protocol(self) -> MiniProto {
+                MiniProto::Ping(self)
+            }
+        }
+
+        impl crate::protocol::OneWayMessage<MiniProto> for ActorRef<MiniProto> {
+            fn into_protocol(self) -> MiniProto {
+                MiniProto::RunReq(self)
+            }
+        }
+
+        struct MiniActor {
+            done: Option<Arc<tokio::sync::Notify>>,
+        }
+
+        impl Actor for MiniActor {
+            type Protocol = MiniProto;
+        }
+
+        impl HandlerDispatch for MiniActor {
+            const IS_SYNC: bool = false;
+            fn dispatch_sync(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                _payload: Payload<MiniProto>,
+                _reply_route: Option<RawReplyRoute>,
+            ) {
+            }
+            async fn dispatch_async(
+                &mut self,
+                ctx: &mut Context<Self>,
+                payload: Payload<MiniProto>,
+                reply_route: Option<RawReplyRoute>,
+            ) {
+                if let Payload::Owned(msg) = payload {
+                    match msg {
+                        MiniProto::Ping(PingReq(v)) => {
+                            let p: ResponsePromise<u32> =
+                                ResponsePromise::from_raw_route(reply_route);
+                            p.deliver(v + 1);
+                        }
+                        MiniProto::RunReq(target) => {
+                            let val = ctx
+                                .mail(PingReq(41))
+                                .request(&target, Duration::from_secs(5))
+                                .await
+                                .unwrap();
+                            assert_eq!(val, 42);
+                            if let Some(n) = self.done.take() {
+                                n.notify_one();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let sys1 = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let sys2 = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+
+        // Spawn 20 passive actors that never initiate requests (`P3`).
+        let mut passive = Vec::new();
+        for _ in 0..20 {
+            passive.push(sys1.spawn_ready(MiniActor { done: None }).await.unwrap());
+        }
+        assert_eq!(
+            sys1.endpoint_dir().active_requester_len(),
+            0,
+            "P3: passive actors that never send requests must not enter active_requesters"
+        );
+
+        // R3: `sys2.register` MUST reject an actor owned by `sys1` with `InvalidArgument`.
+        assert_eq!(
+            sys2.register("foreign", passive[0].clone())
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        // Creating an AsyncClient registers 1 external active requester.
+        let client = sys1.async_client();
+        assert_eq!(sys1.endpoint_dir().active_requester_len(), 1);
+        let reply = client
+            .mail(PingReq(9))
+            .request(&passive[0], Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(reply, 10);
+
+        // One actor sending a request lazily enters `active_requesters` (count == 2, not 21!).
+        let done = Arc::new(tokio::sync::Notify::new());
+        let requester_actor = sys1
+            .spawn_ready(MiniActor {
+                done: Some(Arc::clone(&done)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(sys1.endpoint_dir().active_requester_len(), 1);
+        client
+            .mail(passive[0].clone())
+            .send(&requester_actor)
+            .unwrap();
+        done.notified().await;
+        assert_eq!(sys1.endpoint_dir().active_requester_len(), 2);
+
+        // Dropping client closes its background response-router task; once it
+        // runs on the runtime it removes the client from `endpoint_dir`.
+        drop(client);
+        for _ in 0..64 {
+            if sys1.endpoint_dir().active_requester_len() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(sys1.endpoint_dir().active_requester_len(), 1);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = requester_actor.attach_on_terminate(move |_| {
+            let _ = tx.send(());
+        });
+        requester_actor.kill();
+        rx.await.unwrap();
+        // `unregister_actor` runs right after `notify_terminated` and signals `actor_unregistered_notify`.
+        loop {
+            let notified = sys1.inner.actor_unregistered_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if sys1.endpoint_dir().active_requester_len() == 0 {
+                break;
+            }
+            notified.await;
+        }
+        assert_eq!(sys1.endpoint_dir().active_requester_len(), 0);
+
+        drop(passive);
+        sys1.shutdown().await.unwrap();
+        sys2.shutdown().await.unwrap();
     }
 }

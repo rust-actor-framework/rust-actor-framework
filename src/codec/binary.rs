@@ -158,10 +158,7 @@ pub trait WireEncode: Send + 'static {
         } else {
             None
         };
-        WireEncodePlan {
-            contiguous_hint: Some(contiguous_hint),
-            align_target,
-        }
+        WireEncodePlan::new(Some(contiguous_hint), align_target)
     }
 
     /// Appends the compact binary encoding of `self` to `dst`.

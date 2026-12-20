@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use crate::actor::ActorRef;
+use crate::actor::context::LocalRequesterCell;
 use crate::error::RequestError;
 use crate::id::ActorId;
 #[cfg(feature = "remote")]
@@ -75,11 +76,23 @@ enum EndpointEntry {
     },
 }
 
+enum ActiveRequesterEntry {
+    Typed(LocalWeakHeader, Arc<LocalRequesterCell>),
+    External(Arc<dyn ResponseEndpoint>),
+}
+
 type EndpointShard = CachePadded<RwLock<HashMap<ActorId, EndpointEntry>>>;
 
 /// Sharded weak-reference directory of all live local endpoints in an [`crate::ActorSystem`].
+///
+/// Lock order: `shards[idx]` -> `active_requesters` (pure leaf lock).
 pub(crate) struct EndpointDirectory {
     shards: Box<[EndpointShard; ENDPOINT_DIR_SHARDS]>,
+    /// Compact secondary index tracking ONLY endpoints that have initialized a
+    /// [`LocalRequesterCell`] or registered as an external client (`AsyncClient` /
+    /// `ScopedActor`), keeping peer-disconnect and shutdown request cleanup
+    /// `O(K_active_requesters)` instead of scanning all 64 shards × all actors (`P3`).
+    active_requesters: RwLock<HashMap<ActorId, ActiveRequesterEntry>>,
 }
 
 impl EndpointDirectory {
@@ -92,7 +105,10 @@ impl EndpointDirectory {
             .into_boxed_slice()
             .try_into()
             .unwrap_or_else(|_| unreachable!("exact shard count"));
-        Self { shards }
+        Self {
+            shards,
+            active_requesters: RwLock::new(HashMap::new()),
+        }
     }
 
     #[inline]
@@ -110,36 +126,89 @@ impl EndpointDirectory {
             .shard(actor_id)
             .write()
             .unwrap_or_else(|p| p.into_inner());
+        if let Some(req_arc) = response_target.requester_arc() {
+            self.active_requesters
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(
+                    actor_id,
+                    ActiveRequesterEntry::Typed(response_target.clone(), req_arc),
+                );
+        }
         map.insert(actor_id, EndpointEntry::TypedActor(response_target));
+    }
+
+    /// Lazily records a typed local actor in `active_requesters` on first
+    /// [`LocalRequesterCell`] initialization, guarded under the owning shard
+    /// read lock so concurrent `remove()` can never leave a stale entry (`P3`).
+    pub(crate) fn register_active_requester(
+        &self,
+        actor_id: ActorId,
+        response_target: LocalWeakHeader,
+        requester: Arc<LocalRequesterCell>,
+    ) {
+        let map = self
+            .shard(actor_id)
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        if !map.contains_key(&actor_id) {
+            return;
+        }
+        self.active_requesters
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                actor_id,
+                ActiveRequesterEntry::Typed(response_target, requester),
+            );
     }
 
     /// Registers a protocol-less external endpoint (`AsyncClient` / `ScopedActor`)
     /// using ONLY weak references.
     #[allow(dead_code)]
     pub(crate) fn register_external<E: ResponseEndpoint>(&self, actor_id: ActorId, target: E) {
+        let response_target: Arc<dyn ResponseEndpoint> = Arc::new(target);
         let mut map = self
             .shard(actor_id)
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        map.insert(
-            actor_id,
-            EndpointEntry::External {
-                response_target: Arc::new(target),
-            },
-        );
+        self.active_requesters
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                actor_id,
+                ActiveRequesterEntry::External(Arc::clone(&response_target)),
+            );
+        map.insert(actor_id, EndpointEntry::External { response_target });
     }
 
     /// Removes `actor_id` when the endpoint exits (dropping any removed entry
-    /// strictly outside the shard lock).
+    /// strictly outside every lock). Actors that never initialized a requester
+    /// cell skip `active_requesters` completely (`P3`).
     #[inline]
     pub(crate) fn remove(&self, actor_id: ActorId) {
-        let removed = {
+        let (removed, removed_req) = {
             let mut map = self
                 .shard(actor_id)
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
-            map.remove(&actor_id)
+            let removed = map.remove(&actor_id);
+            let had_requester = match &removed {
+                Some(EndpointEntry::External { .. }) => true,
+                Some(EndpointEntry::TypedActor(hdr)) => hdr.requester().is_some(),
+                None => false,
+            };
+            let removed_req = if had_requester {
+                self.active_requesters
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&actor_id)
+            } else {
+                None
+            };
+            (removed, removed_req)
         };
+        drop(removed_req);
         drop(removed);
     }
 
@@ -210,16 +279,17 @@ impl EndpointDirectory {
     ) {
         let mut typed_targets = Vec::new();
         let mut external_targets = Vec::new();
-        for shard in self.shards.iter() {
-            let map = shard.0.read().unwrap_or_else(|p| p.into_inner());
-            for entry in map.values() {
+        {
+            let active = self
+                .active_requesters
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            for entry in active.values() {
                 match entry {
-                    EndpointEntry::TypedActor(response_target) => {
-                        if let Some(req_arc) = response_target.requester_arc() {
-                            typed_targets.push((response_target.clone(), req_arc));
-                        }
+                    ActiveRequesterEntry::Typed(response_target, req_arc) => {
+                        typed_targets.push((response_target.clone(), Arc::clone(req_arc)));
                     }
-                    EndpointEntry::External { response_target } => {
+                    ActiveRequesterEntry::External(response_target) => {
                         external_targets.push(Arc::clone(response_target));
                     }
                 }
@@ -248,21 +318,22 @@ impl EndpointDirectory {
     /// Fails all remaining in-flight pending requests across every live local
     /// endpoint during `ActorSystem::shutdown()` Step 5 (`SYS_SHUTDOWN`).
     ///
-    /// Snapshots endpoint handles shard-by-shard and executes all deliveries
-    /// and user drops strictly OUTSIDE every lock.
+    /// Snapshots active requester handles and executes all deliveries and user
+    /// drops strictly OUTSIDE every lock (`P3`).
     pub(crate) fn fail_all_pending(&self, error: RequestError) {
         let mut typed_targets = Vec::new();
         let mut external_targets = Vec::new();
-        for shard in self.shards.iter() {
-            let map = shard.0.read().unwrap_or_else(|p| p.into_inner());
-            for entry in map.values() {
+        {
+            let active = self
+                .active_requesters
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            for entry in active.values() {
                 match entry {
-                    EndpointEntry::TypedActor(response_target) => {
-                        if let Some(req_arc) = response_target.requester_arc() {
-                            typed_targets.push((response_target.clone(), req_arc));
-                        }
+                    ActiveRequesterEntry::Typed(response_target, req_arc) => {
+                        typed_targets.push((response_target.clone(), Arc::clone(req_arc)));
                     }
-                    EndpointEntry::External { response_target } => {
+                    ActiveRequesterEntry::External(response_target) => {
                         external_targets.push(Arc::clone(response_target));
                     }
                 }
@@ -281,6 +352,15 @@ impl EndpointDirectory {
         for response_target in external_targets {
             response_target.fail_all_pending(error.clone());
         }
+    }
+
+    /// Returns the number of tracked active requester endpoints (for tests/diagnostics).
+    #[cfg(test)]
+    pub(crate) fn active_requester_len(&self) -> usize {
+        self.active_requesters
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     /// Returns the number of currently tracked weak endpoints (for diagnostics/soak).

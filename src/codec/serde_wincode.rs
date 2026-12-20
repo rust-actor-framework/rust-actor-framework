@@ -738,8 +738,9 @@ struct Variant<'a, 'b, 'de, 'sys> {
 impl<'de> de::EnumAccess<'de> for Variant<'_, '_, 'de, '_> {
     type Error = Error;
     type Variant = Self;
+    #[inline]
     fn variant_seed<V: de::DeserializeSeed<'de>>(self, seed: V) -> ResultOf<(V::Value, Self)> {
-        let id = self.decoder.get::<u32>()?;
+        let id = super::wire_buf::get_u32_le(self.decoder.src)?;
         let tag = seed.deserialize(de::value::U32Deserializer::<Error>::new(id))?;
         Ok((tag, self))
     }
@@ -1030,4 +1031,54 @@ pub(super) fn encode_without_scope<T: Serialize>(
             overflow: false,
         })
         .map_err(|e| e.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::{Deserialize, Serialize};
+
+    use super::*;
+    use crate::config::ActorSystemConfig;
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    enum SampleEnum {
+        Unit,
+        Newtype(u64),
+        Tuple(u32, String),
+        Struct { flag: bool, count: i32 },
+    }
+
+    #[test]
+    fn c3_serde_wincode_enum_variant_tag_roundtrip_and_truncated_rejection() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let samples = [
+            SampleEnum::Unit,
+            SampleEnum::Newtype(0xDEAD_BEEF_CAFE_BABE),
+            SampleEnum::Tuple(42, "hello".to_owned()),
+            SampleEnum::Struct {
+                flag: true,
+                count: -7,
+            },
+        ];
+        for sample in &samples {
+            let mut buf = BytesMut::new();
+            let mut enc = EncodeCtx::new(&sys);
+            SerdeWincodeCodec::encode(sample, &mut buf, &mut enc).unwrap();
+            let mut src = &buf[..];
+            let mut dec = DecodeCtx::new(&sys);
+            let decoded: SampleEnum = SerdeWincodeCodec::decode(&mut src, &mut dec).unwrap();
+            assert!(src.is_empty());
+            assert_eq!(&decoded, sample);
+        }
+
+        // Truncated 0..3 byte enum tags must cleanly fail with SerializationFailed.
+        for truncated in [&[][..], &[0][..], &[0, 0][..], &[0, 0, 0][..]] {
+            let mut src = truncated;
+            let mut dec = DecodeCtx::new(&sys);
+            let err = SerdeWincodeCodec::decode::<SampleEnum>(&mut src, &mut dec).unwrap_err();
+            assert_eq!(err.code, ErrorCode::SerializationFailed);
+        }
+
+        sys.shutdown_blocking().unwrap();
+    }
 }

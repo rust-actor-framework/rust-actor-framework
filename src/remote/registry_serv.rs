@@ -442,7 +442,7 @@ impl RegistryServ {
             }
         };
 
-        let mut out = BytesMut::with_capacity(48);
+        let mut out = BytesMut::with_capacity(resolved.wire.encoded_len());
         resolved.wire.encode_wire(&mut out);
         Ok(out.freeze())
     }
@@ -473,7 +473,7 @@ impl RegistryServ {
                 return Ok(resolved.wire);
             }
 
-            let mut payload = BytesMut::with_capacity(64);
+            let mut payload = BytesMut::with_capacity(endpoint.wire_size_hint() + 14);
             let mut enc = EncodeCtx::new(sys);
             endpoint.wire_encode(&mut payload, &mut enc)?;
             P::PROTOCOL_ID
@@ -548,10 +548,16 @@ impl RegistryServ {
                 return Ok(resolved.wire);
             }
 
-            let mut payload = BytesMut::with_capacity(64 + name.len());
+            let mut payload =
+                BytesMut::with_capacity(bound_endpoint.wire_size_hint() + 4 + name.len() + 14);
             let mut enc = EncodeCtx::new(sys);
             bound_endpoint.wire_encode(&mut payload, &mut enc)?;
-            name.to_owned().wire_encode(&mut payload, &mut enc)?;
+            // Encode `&str` directly without allocating a temporary `String` (`P6`).
+            enc.consume_collection_elements(name.len())?;
+            let str_bytes = 4usize.saturating_add(name.len());
+            enc.check_additional_budget(&payload, str_bytes)?;
+            crate::codec::wire_buf::put_u32_le(&mut payload, name.len() as u32);
+            crate::codec::wire_buf::put_bytes(&mut payload, name.as_bytes());
             P::PROTOCOL_ID
                 .as_u64()
                 .wire_encode(&mut payload, &mut enc)?;

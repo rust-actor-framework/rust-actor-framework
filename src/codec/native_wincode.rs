@@ -250,6 +250,7 @@ impl WincodeCodec {
         super::WireEncodePlan {
             contiguous_hint: Some(contiguous_hint),
             align_target,
+            exact_wincode_size: Some(total),
         }
     }
 
@@ -287,12 +288,10 @@ impl WincodeCodec {
         ctx.check_additional_budget(dst, total_bytes)?;
         let start = dst.len();
         dst.reserve(contiguous_bytes);
-        if prefix_size > 0 {
-            match super::wire_buf::write_wincode_exact(dst, prefix_size, prefix) {
-                Ok(true) => {}
-                Ok(false) => return Err(ActorError::new(ErrorCode::SerializationFailed)),
-                Err(error) => return Err(codec_error(error)),
-            }
+        match super::wire_buf::write_wincode_exact(dst, prefix_size, prefix) {
+            Ok(true) => {}
+            Ok(false) => return Err(ActorError::new(ErrorCode::SerializationFailed)),
+            Err(error) => return Err(codec_error(error)),
         }
         super::wire_buf::put_u64_le(dst, tail.len() as u64);
         if let Err(err) = ctx.set_detached_tail(tail.clone(), dst.len()) {
@@ -339,8 +338,12 @@ impl WincodeCodec {
         if T::MAY_DETACH_TAIL && ctx.can_detach_tail() && value.encode_detached_prefix(dst, ctx)? {
             return Ok(());
         }
-        let size = wincode::serialized_size(value).map_err(codec_error)?;
-        let size = usize::try_from(size).map_err(|_| ActorError::new(ErrorCode::FrameTooLarge))?;
+        let size = if let Some(planned) = ctx.take_planned_wincode_size() {
+            planned
+        } else {
+            let size = wincode::serialized_size(value).map_err(codec_error)?;
+            usize::try_from(size).map_err(|_| ActorError::new(ErrorCode::FrameTooLarge))?
+        };
         ctx.check_and_reserve(dst, size)?;
         match super::wire_buf::write_wincode_exact(dst, size, value) {
             Ok(true) => Ok(()),
@@ -415,7 +418,7 @@ mod tests {
 
         let mut dst = BytesMut::from(&b"hdr"[..]);
         let mut tail_slot = None;
-        let parent = EncodeCtx::new(&sys);
+        let mut parent = EncodeCtx::new(&sys);
         let mut ctx = parent.for_frame(0, Some(&mut tail_slot));
         WincodeCodec::encode(&large, &mut dst, &mut ctx).unwrap();
         assert_eq!(&dst[..3], b"hdr");
@@ -447,7 +450,7 @@ mod tests {
         let mut dst = BytesMut::from(&b"prefix"[..]);
         let cap_before = dst.capacity();
         let mut tail_slot = None;
-        let parent = EncodeCtx::new(&sys);
+        let mut parent = EncodeCtx::new(&sys);
         let mut ctx = parent.for_frame(0, Some(&mut tail_slot));
         let err = WincodeCodec::encode(&large, &mut dst, &mut ctx).unwrap_err();
         assert_eq!(err.code, ErrorCode::FrameTooLarge);
@@ -473,5 +476,69 @@ mod tests {
                 Some((8, (v8k.as_ptr().addr() & 31) as u8))
             );
         }
+    }
+
+    #[test]
+    fn c1_planned_wincode_size_is_forwarded_and_consumed_once() {
+        let sys = test_system(256 * 1024);
+        let value: String = "planned-wincode-size-payload-".repeat(64);
+
+        let plan = WincodeCodec::encode_plan(&value);
+        let expected_size = wincode::serialized_size(&value).unwrap() as usize;
+        assert_eq!(plan.exact_wincode_size, Some(expected_size));
+        assert_eq!(plan.contiguous_hint, Some(expected_size));
+
+        // 1. Passing the planned exact size through `for_frame` succeeds and
+        //    consumes the one-shot planned size (proving `encode` reads it
+        //    instead of silently ignoring it).
+        let mut dst = BytesMut::with_capacity(expected_size);
+        let mut parent = EncodeCtx::new(&sys).with_planned_wincode_size(plan.exact_wincode_size);
+        let mut frame_ctx = parent.for_frame(0, None);
+        WincodeCodec::encode(&value, &mut dst, &mut frame_ctx).unwrap();
+        assert_eq!(frame_ctx.take_planned_wincode_size(), None);
+        assert_eq!(&dst[..], wincode::serialize(&value).unwrap());
+
+        // 2. Deliberately under-sizing `planned_wincode_size` MUST cause
+        //    `WincodeCodec::encode` to fail with `SerializationFailed` (proving
+        //    it bypassed a redundant `wincode::serialized_size` pass).
+        let mut short_dst = BytesMut::with_capacity(expected_size);
+        let mut bad_parent =
+            EncodeCtx::new(&sys).with_planned_wincode_size(Some(expected_size - 1));
+        let mut bad_frame_ctx = bad_parent.for_frame(0, None);
+        let err = WincodeCodec::encode(&value, &mut short_dst, &mut bad_frame_ctx).unwrap_err();
+        assert_eq!(err.code, ErrorCode::SerializationFailed);
+        assert!(short_dst.is_empty());
+
+        // 3. Subsequent encode on the consumed `frame_ctx` falls back to
+        //    computing `serialized_size` fresh.
+        let mut dst2 = BytesMut::with_capacity(expected_size);
+        WincodeCodec::encode(&value, &mut dst2, &mut frame_ctx).unwrap();
+        assert_eq!(&dst2[..], &dst[..]);
+
+        sys.shutdown_blocking().unwrap();
+    }
+
+    #[test]
+    fn c2_encode_detached_tail_supports_zero_size_prefix_and_enforces_exact_write() {
+        let sys = test_system(1024 * 1024);
+        let large = Bytes::from(vec![0x5A; 32 * 1024]);
+
+        // Legitimate zero-size prefix `&()` invokes `write_wincode_exact` and detaches cleanly.
+        let mut dst = BytesMut::from(&b"hdr"[..]);
+        let mut tail_slot = None;
+        let mut parent = EncodeCtx::new(&sys);
+        let mut ctx = parent.for_frame(0, Some(&mut tail_slot));
+        assert!(WincodeCodec::encode_detached_tail(&(), &large, &mut dst, &mut ctx).unwrap());
+        assert_eq!(&dst[..3], b"hdr");
+        assert_eq!(dst.len(), 3 + 8);
+        assert_eq!(tail_slot.expect("detached tail").0.as_ptr(), large.as_ptr());
+
+        // `write_wincode_exact` with size == 0 rejects any non-zero writer output without mutating `dst`.
+        let mut bad_dst = BytesMut::from(&b"hdr"[..]);
+        let res = crate::codec::wire_buf::write_wincode_exact(&mut bad_dst, 0, &42u8);
+        assert!(res.is_err());
+        assert_eq!(&bad_dst[..], b"hdr");
+
+        sys.shutdown_blocking().unwrap();
     }
 }
