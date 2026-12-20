@@ -630,6 +630,12 @@ impl<'a> FixedBufReader<'a> {
         self.buf.len()
     }
 
+    /// Returns a bounded subwindow for a specialized bulk decoder.
+    #[inline]
+    pub(super) fn take_bytes(&mut self, len: usize) -> Result<&'a [u8], ActorError> {
+        take_slice(&mut self.buf, len)
+    }
+
     /// Reads an exact `[u8; N]` from the front of this window and advances it.
     ///
     /// # Panics

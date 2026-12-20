@@ -303,6 +303,11 @@ pub trait WireDecode: Sized + Send + 'static {
     #[doc(hidden)]
     const FIXED_WIRE_SIZE: Option<usize> = None;
 
+    /// Size for direct, single-field protocol decoding. Specialized decoders
+    /// can opt out without giving up their fixed width inside other values.
+    #[doc(hidden)]
+    const DIRECT_VARIANT_SIZE: Option<usize> = Self::FIXED_WIRE_SIZE;
+
     /// Static nesting depth contributed by decoding a fixed-layout value of
     /// `Self` (used for single upfront `MAX_NESTING_DEPTH` validation).
     #[doc(hidden)]
@@ -986,7 +991,8 @@ impl<K: WireEncode, V: WireEncode, S: BuildHasher + Send + 'static> WireEncode
     fn wire_encode(&self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
         if let (Some(kf), Some(vf)) = (K::FIXED_WIRE_SIZE, V::FIXED_WIRE_SIZE)
             && let Some(entry_bytes) = kf.checked_add(vf)
-            && entry_bytes > 0
+            && kf > 0
+            && vf > 0
         {
             let elem_depth =
                 wire_buf::max_depth(K::ENCODE_FIXED_WIRE_DEPTH, V::ENCODE_FIXED_WIRE_DEPTH);
@@ -1046,7 +1052,8 @@ impl<K: WireDecode + Eq + Hash, V: WireDecode, S: BuildHasher + Default + Send +
     fn wire_decode(src: &mut &[u8], ctx: &mut DecodeCtx<'_>) -> Result<Self, ActorError> {
         if let (Some(kf), Some(vf)) = (K::FIXED_WIRE_SIZE, V::FIXED_WIRE_SIZE)
             && let Some(entry_bytes) = kf.checked_add(vf)
-            && entry_bytes > 0
+            && kf > 0
+            && vf > 0
         {
             ctx.check_fixed_depth(1)?;
             let len = wire_buf::get_u32_le(src)? as usize;
@@ -1154,7 +1161,8 @@ impl<K: WireEncode, V: WireEncode> WireEncode for BTreeMap<K, V> {
     fn wire_encode(&self, dst: &mut BytesMut, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
         if let (Some(kf), Some(vf)) = (K::FIXED_WIRE_SIZE, V::FIXED_WIRE_SIZE)
             && let Some(entry_bytes) = kf.checked_add(vf)
-            && entry_bytes > 0
+            && kf > 0
+            && vf > 0
         {
             let elem_depth =
                 wire_buf::max_depth(K::ENCODE_FIXED_WIRE_DEPTH, V::ENCODE_FIXED_WIRE_DEPTH);
@@ -1212,7 +1220,8 @@ impl<K: WireDecode + Ord, V: WireDecode> WireDecode for BTreeMap<K, V> {
     fn wire_decode(src: &mut &[u8], ctx: &mut DecodeCtx<'_>) -> Result<Self, ActorError> {
         if let (Some(kf), Some(vf)) = (K::FIXED_WIRE_SIZE, V::FIXED_WIRE_SIZE)
             && let Some(entry_bytes) = kf.checked_add(vf)
-            && entry_bytes > 0
+            && kf > 0
+            && vf > 0
         {
             ctx.check_fixed_depth(1)?;
             let len = wire_buf::get_u32_le(src)? as usize;
@@ -1348,6 +1357,9 @@ impl<T: WireEncode, const N: usize> WireEncode for [T; N] {
 }
 
 impl<T: WireDecode, const N: usize> WireDecode for [T; N] {
+    // Preserve wire_decode_fixed_array and avoid materializing an intermediate
+    // fixed-reader result when the whole message is a primitive array.
+    const DIRECT_VARIANT_SIZE: Option<usize> = None;
     const MIN_WIRE_BYTES: usize = N.saturating_mul(T::MIN_WIRE_BYTES);
     const FIXED_WIRE_SIZE: Option<usize> =
         if N.saturating_mul(std::mem::size_of::<T>()) > wire_buf::MAX_INLINE_ARRAY_STACK_BYTES {
@@ -1411,6 +1423,10 @@ impl<T: WireDecode, const N: usize> WireDecode for [T; N] {
     #[inline]
     fn wire_decode_fixed(r: &mut wire_buf::FixedBufReader<'_>) -> Result<Self, ActorError> {
         wire_buf::check_inline_array_stack_bytes::<T, N>()?;
+        if let Some(fixed) = Self::FIXED_WIRE_SIZE {
+            let mut src = r.take_bytes(fixed)?;
+            return T::wire_decode_fixed_array::<N>(&mut src, fixed);
+        }
         wire_buf::try_build_array(|_| T::wire_decode_fixed(r))
     }
 }

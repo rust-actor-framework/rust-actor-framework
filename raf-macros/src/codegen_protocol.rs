@@ -333,7 +333,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                         payload_decode_arms.push(quote! {
                             #vid_const_ident => {
                                 if let ::core::option::Option::Some(__fixed) =
-                                    <#req_ty as #raf::WireDecode>::FIXED_WIRE_SIZE
+                                    <#req_ty as #raf::WireDecode>::DIRECT_VARIANT_SIZE
                                 {
                                     if __fixed == 0usize {
                                         let __units =
@@ -420,7 +420,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                             payload_decode_arms.push(quote! {
                                 #vid_const_ident => {
                                     if let ::core::option::Option::Some(__fixed) =
-                                        <#ty as #raf::WireDecode>::FIXED_WIRE_SIZE
+                                        <#ty as #raf::WireDecode>::DIRECT_VARIANT_SIZE
                                     {
                                         if __fixed == 0usize {
                                             let __units =
@@ -537,7 +537,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                             payload_decode_arms.push(quote! {
                                 #vid_const_ident => {
                                     if let ::core::option::Option::Some(__fixed) =
-                                        <#ty as #raf::WireDecode>::FIXED_WIRE_SIZE
+                                        <#ty as #raf::WireDecode>::DIRECT_VARIANT_SIZE
                                     {
                                         if __fixed == 0usize {
                                             let __units =

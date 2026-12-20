@@ -328,15 +328,9 @@ impl Compound<'_, '_, '_> {
             && sample_bytes > 0
         {
             let est = left.saturating_mul(sample_bytes);
-            // Fixed primitives and small structs (`<= 64 B`) get exact one-shot
-            // reservation; larger variable elements are capped to avoid a single
-            // oversized leading element triggering a multi-megabyte reservation.
-            let capped = if sample_bytes <= 64 {
-                est
-            } else {
-                est.min(256 * 1024)
-            };
-            let reserve = capped.min(self.encoder.remaining_budget);
+            // A short first item does not imply a fixed-width sequence. Bound
+            // speculative growth even for options and small enum variants.
+            let reserve = est.min(256 * 1024).min(self.encoder.remaining_budget);
             if reserve > 0 {
                 self.encoder.dst.reserve(reserve);
             }
