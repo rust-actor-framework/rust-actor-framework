@@ -191,6 +191,18 @@ pub trait WireEncode: Send + 'static {
         unreachable!("wire_encode_fixed called on type with FIXED_WIRE_SIZE == None");
     }
 
+    /// Write fixed-width array elements into an existing cursor without a length prefix.
+    #[doc(hidden)]
+    #[inline]
+    fn wire_encode_fixed_slice(slice: &[Self], w: &mut wire_buf::FixedBufWriter<'_>)
+    where
+        Self: Sized,
+    {
+        for item in slice {
+            item.wire_encode_fixed(w);
+        }
+    }
+
     /// Bulk slice encoding hook specialized by primitive types for single-`memcpy`
     /// encoding on little-endian targets and by fixed-layout structs for
     /// single-reserve direct cursor writes (zero `unsafe` in callers).
@@ -588,6 +600,12 @@ macro_rules! impl_wire_numeric {
                 #[inline(always)]
                 fn wire_encode_fixed(&self, w: &mut wire_buf::FixedBufWriter<'_>) {
                     w.$put(*self);
+                }
+
+                #[cfg(target_endian = "little")]
+                #[inline]
+                fn wire_encode_fixed_slice(slice: &[Self], w: &mut wire_buf::FixedBufWriter<'_>) {
+                    w.put_native_slice(slice);
                 }
 
                 #[inline]
@@ -1350,9 +1368,7 @@ impl<T: WireEncode, const N: usize> WireEncode for [T; N] {
 
     #[inline]
     fn wire_encode_fixed(&self, w: &mut wire_buf::FixedBufWriter<'_>) {
-        for item in self {
-            item.wire_encode_fixed(w);
-        }
+        T::wire_encode_fixed_slice(self, w);
     }
 }
 

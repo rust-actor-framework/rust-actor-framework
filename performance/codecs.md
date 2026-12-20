@@ -15,6 +15,7 @@ For measurements, choose five available physical cores on one NUMA node, leave o
 ```bash
 output="$(mktemp -d)"
 taskset -c 0 cargo bench --locked --features remote --bench integer_vectors > "$output/vectors.csv"
+taskset -c 0 cargo bench --locked --features remote --bench fixed_arrays > "$output/arrays.csv"
 taskset -c 0-4 cargo bench --locked --all-features --bench codec_comparison > "$output/run-1.csv"
 taskset -c 0-4 cargo bench --locked --all-features --bench codec_comparison > "$output/run-2.csv"
 taskset -c 0-4 cargo bench --locked --all-features --bench codec_allocations > "$output/allocations.csv"
@@ -51,3 +52,5 @@ Both protocols have the same variant IDs, handler bodies and typed replies. The 
 Adding a schema requires reviewing its size, depth, tags, allocation bounds and borrowed layout. A derive alone cannot enforce RAF's structural limits. The native path does not handle recursive schemas, collections of zero-width elements, embedded actor references, or arbitrary Serde representations. The two protocols have distinct identities and never negotiate a silent format change.
 
 The [integer-vector sweep](../benches/integer_vectors.rs) isolates `raf_binary` encoding for tagged `u16`, `u32`, and `u64` collections, including 4,080, 4,096, and 4,112 bytes. Check the data size and protocol columns when comparing revisions. Each body also includes an eight-byte tag and a four-byte length. The sweep checks the encoded size and a round trip before timing. It reuses a buffer and calls `encode_variant` directly. It does not measure proxy allocation, frame-start alignment or socket writes. Use complete frame construction with and without an alignment target to isolate those costs.
+
+The [fixed-array benchmark](../benches/fixed_arrays.rs) compares `WireEncode::wire_encode` (`direct`), a derived protocol's `encode_variant` (`protocol`), and a non-inlined field writer (`cursor`). The last case isolates writes when the compiler cannot see the cursor's remaining capacity. It omits protocol framing and context checks. Each path reads the same array and reuses the same destination. Compare rows with matching data type, byte count and `dst_minus_src_mod4096` (0 or 16). The padding used to position the destination stays outside the encoded body.

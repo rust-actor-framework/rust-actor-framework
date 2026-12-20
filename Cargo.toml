@@ -125,6 +125,11 @@ harness = false
 required-features = ["macros", "remote"]
 
 [[bench]]
+name = "fixed_arrays"
+harness = false
+required-features = ["macros", "remote"]
+
+[[bench]]
 name = "codec_comparison"
 harness = false
 required-features = ["macros", "tls"]

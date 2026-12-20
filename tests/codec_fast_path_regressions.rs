@@ -1,4 +1,6 @@
 #![cfg(feature = "remote")]
+#![forbid(unsafe_code)]
+
 use bytes::BytesMut;
 use raf::{
     ActorSystem, ActorSystemConfig, DecodeCtx, EncodeCtx, ErrorCode, SerdeWincodeCodec, WireDecode,
@@ -74,5 +76,53 @@ fn fixed_array_consumes_only_its_subwindow() {
         data
     );
     assert!(src.is_empty());
+    sys.block_on(sys.shutdown()).unwrap();
+}
+
+#[cfg(feature = "macros")]
+#[test]
+fn fixed_array_request_and_reply_respect_wire_layout_and_frame_budget() {
+    use raf::{RemoteProtocol, RemoteRequestMessage};
+
+    #[derive(raf::Protocol)]
+    #[protocol(name = "test.fixed.arrays", codec = "raf_binary", remote)]
+    enum Arrays {
+        #[variant(id = 1)]
+        #[request(reply = [u8; 4096])]
+        Echo([u32; 1024]),
+    }
+
+    let sys = ActorSystem::new(ActorSystemConfig {
+        worker_threads: Some(1),
+        max_frame_size: 4096,
+        ..Default::default()
+    })
+    .unwrap();
+    let words = std::array::from_fn(|i| 0x1234_0000u32 + i as u32);
+    let msg = Arrays::Echo(words);
+    let mut dst = BytesMut::new();
+    let tag = Arrays::encode_variant(&msg, &mut dst, &mut EncodeCtx::new(&sys)).unwrap();
+    let expected: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    assert_eq!(&dst[..], expected);
+    let mut src = &dst[..];
+    let Arrays::Echo(decoded) =
+        Arrays::decode_variant(tag, &mut src, &mut DecodeCtx::new(&sys)).unwrap();
+    assert_eq!(decoded, words);
+    assert!(src.is_empty());
+
+    dst.clear();
+    let reply = std::array::from_fn(|i| i as u8);
+    <[u32; 1024] as RemoteRequestMessage<Arrays>>::encode_reply(
+        &reply,
+        &mut dst,
+        &mut EncodeCtx::new(&sys),
+    )
+    .unwrap();
+    assert_eq!(&dst[..], &reply);
+
+    dst.truncate(1);
+    let err = Arrays::encode_variant(&msg, &mut dst, &mut EncodeCtx::new(&sys)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::FrameTooLarge);
+    assert_eq!(&dst[..], &reply[..1]);
     sys.block_on(sys.shutdown()).unwrap();
 }

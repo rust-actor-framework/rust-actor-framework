@@ -379,18 +379,26 @@ impl FixedBufWriter<'_> {
     /// Panics if `self.written() + bytes.len()` exceeds the reserved `limit`.
     #[inline(always)]
     pub fn put_bytes(&mut self, bytes: &[u8]) {
-        let n = bytes.len();
+        self.put_native_slice(bytes);
+    }
+
+    /// Copy a primitive slice with a single cursor bounds check. Multi-byte
+    /// callers must select this path only on little-endian targets.
+    #[inline(always)]
+    pub(super) fn put_native_slice<T: SealedLePrimitive>(&mut self, slice: &[T]) {
+        let n = std::mem::size_of_val(slice);
         if n == 0 {
             return;
         }
         if self.limit - self.offset < n {
             fixed_writer_overflow();
         }
-        // SAFETY: `self.ptr` has valid mutable provenance over `self.limit`
-        // bytes of `dst`'s spare capacity, `self.offset + n <= self.limit` was
-        // verified above, and `bytes` is disjoint from `dst`.
+        // SAFETY: SealedLePrimitive admits only padding-free numeric types, so
+        // all n source bytes are initialized. The slice is disjoint from the
+        // exclusively borrowed spare span. The check above proves that n bytes
+        // fit at the current offset, and byte copies require no alignment.
         unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr.add(self.offset), n);
+            ptr::copy_nonoverlapping(slice.as_ptr().cast::<u8>(), self.ptr.add(self.offset), n);
         }
         self.offset += n;
     }
@@ -1183,6 +1191,39 @@ pub fn get_f64_le(src: &mut &[u8]) -> Result<f64, ActorError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_array_writes_preserve_offsets_endianness_and_panic_safety() {
+        use crate::WireEncode;
+
+        let words = [0x0123_4567u32, 0x89ab_cdef];
+        let floats = [f32::from_bits(0x7fc0_1234), -0.0];
+        let mut dst = BytesMut::new();
+        write_fixed_with(&mut dst, 21, |w| {
+            w.put_u8(0xaa);
+            words.wire_encode_fixed(w);
+            floats.wire_encode_fixed(w);
+            [0u64; 0].wire_encode_fixed(w);
+            [true, false].wire_encode_fixed(w);
+            w.put_u16_le(0xbeef);
+            assert_eq!(w.written(), 21);
+        });
+        let mut expected = vec![0xaa];
+        expected.extend(words.into_iter().flat_map(u32::to_le_bytes));
+        expected.extend(floats.into_iter().flat_map(f32::to_le_bytes));
+        expected.extend([1, 0, 0xef, 0xbe]);
+        assert_eq!(&dst[..], expected);
+
+        // Eight bytes reserved, but only seven remain after the tag.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_fixed_with(&mut dst, 8, |w| {
+                w.put_u8(0xbb);
+                words.wire_encode_fixed(w);
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(&dst[..], expected);
+    }
 
     /// Pure synchronous Miri-compatible test covering every `unsafe` primitive
     /// in `wire_buf` (`skip_header`, `backpatch_header`, `put_fixed`, `put_bytes`,
