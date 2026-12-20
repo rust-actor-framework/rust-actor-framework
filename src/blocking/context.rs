@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,7 @@ use crate::runtime::{ActorSystem, DetachedHandle, Scheduled};
 
 struct BlockingControlState {
     deferred_controls: VecDeque<ControlSignal>,
-    node_monitors: Arc<Mutex<HashSet<NodeMonitorId>>>,
+    node_monitors: Option<HashSet<NodeMonitorId>>,
     pending_stop: Option<ExitReason>,
     draining_shutdown: bool,
     unreachable_pending: bool,
@@ -78,7 +78,7 @@ impl<A: BlockingActor> BlockingCtx<A> {
             current_broadcaster: Cell::new(None),
             ctrl: RefCell::new(BlockingControlState {
                 deferred_controls: VecDeque::new(),
-                node_monitors: Arc::new(Mutex::new(HashSet::new())),
+                node_monitors: None,
                 pending_stop: None,
                 draining_shutdown: false,
                 unreachable_pending: false,
@@ -163,7 +163,7 @@ impl<A: BlockingActor> BlockingCtx<A> {
     }
 
     /// Synonym for [`Self::monitor`].
-    #[inline]
+    #[inline(always)]
     pub fn watch<P: Protocol>(&self, who: &ActorRef<P>) -> MonitorId {
         self.monitor(who)
     }
@@ -174,10 +174,22 @@ impl<A: BlockingActor> BlockingCtx<A> {
         monitor_local_actor(&self.weak_header, who, Priority::High)
     }
 
+    /// Synonym for [`Self::monitor_urgent`].
+    #[inline(always)]
+    pub fn watch_urgent<P: Protocol>(&self, who: &ActorRef<P>) -> MonitorId {
+        self.monitor_urgent(who)
+    }
+
     /// Cancels a previously registered monitor subscription.
     #[inline]
     pub fn demonitor(&self, id: MonitorId) {
         demonitor_local_actor(&self.weak_header, id);
+    }
+
+    /// Synonym for [`Self::demonitor`].
+    #[inline(always)]
+    pub fn unwatch(&self, id: MonitorId) {
+        self.demonitor(id);
     }
 
     /// Establishes a symmetric, idempotent bidirectional `link` with `who`.
@@ -202,48 +214,57 @@ impl<A: BlockingActor> BlockingCtx<A> {
         if node_id == self.system.node_id() {
             return id;
         }
-        let monitors = Arc::clone(&self.ctrl.borrow().node_monitors);
-        monitors
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        self.ctrl
+            .borrow_mut()
+            .node_monitors
+            .get_or_insert_with(HashSet::new)
             .insert(id);
         let weak_hdr = self.weak_header.clone();
-        let weak_monitors = Arc::downgrade(&monitors);
         self.system.register_node_monitor(
             id,
             node_id,
             Box::new(move |nd| {
-                if let Some(set) = weak_monitors.upgrade() {
-                    set.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-                }
-                weak_hdr.push_control(ControlSignal::NodeDown(nd));
+                weak_hdr.push_control(ControlSignal::NodeDown(id, nd));
             }),
         );
         id
     }
 
-    /// Cancels a previously registered node disconnect monitor.
+    /// Synonym for [`Self::monitor_node`].
+    #[inline(always)]
+    pub fn watch_node(&self, node_id: NodeId) -> NodeMonitorId {
+        self.monitor_node(node_id)
+    }
+
+    /// Cancels a previously registered node disconnect monitor and suppresses
+    /// any already-queued [`BlockingEvent::NodeDown`] for `id` (`WL-B5`).
     pub fn demonitor_node(&self, id: NodeMonitorId) {
-        self.ctrl
-            .borrow()
-            .node_monitors
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&id);
+        if let Some(ref mut nm) = self.ctrl.borrow_mut().node_monitors {
+            nm.remove(&id);
+        }
         self.system.demonitor_node(id);
     }
 
-    fn cleanup_node_monitors(&self) {
-        let ids: Vec<NodeMonitorId> = self
-            .ctrl
-            .borrow()
+    /// Synonym for [`Self::demonitor_node`].
+    #[inline(always)]
+    pub fn unwatch_node(&self, id: NodeMonitorId) {
+        self.demonitor_node(id);
+    }
+
+    #[inline]
+    fn accept_node_down(&self, id: NodeMonitorId) -> bool {
+        self.ctrl
+            .borrow_mut()
             .node_monitors
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .drain()
-            .collect();
-        for id in ids {
-            self.system.demonitor_node(id);
+            .as_mut()
+            .is_some_and(|nm| nm.remove(&id))
+    }
+
+    fn cleanup_node_monitors(&self) {
+        if let Some(nm) = self.ctrl.borrow_mut().node_monitors.take() {
+            for id in nm {
+                self.system.demonitor_node(id);
+            }
         }
     }
 
@@ -348,6 +369,18 @@ impl<A: BlockingActor> BlockingCtx<A> {
         self.spawn_monitored_with_options(actor, SpawnOptions::default())
     }
 
+    /// Synonym for [`Self::spawn_monitored`].
+    #[inline(always)]
+    pub fn spawn_watched<C>(
+        &self,
+        actor: C,
+    ) -> Result<(ActorRef<C::Protocol>, MonitorId), ActorError>
+    where
+        C: Actor + HandlerDispatch,
+    {
+        self.spawn_monitored(actor)
+    }
+
     /// Atomically spawns a child event-based actor with explicit [`SpawnOptions`]
     /// and installs a one-way ordered [`Self::monitor`] **before** the child
     /// actor's task is scheduled on Tokio (`R4-BUG-08`).
@@ -371,6 +404,19 @@ impl<A: BlockingActor> BlockingCtx<A> {
             },
         )?;
         Ok((child_ref, monitor_id))
+    }
+
+    /// Synonym for [`Self::spawn_monitored_with_options`].
+    #[inline(always)]
+    pub fn spawn_watched_with_options<C>(
+        &self,
+        actor: C,
+        opts: SpawnOptions,
+    ) -> Result<(ActorRef<C::Protocol>, MonitorId), ActorError>
+    where
+        C: Actor + HandlerDispatch,
+    {
+        self.spawn_monitored_with_options(actor, opts)
     }
 
     /// Spawns a child dedicated-thread [`BlockingActor`] on the same [`ActorSystem`].
@@ -484,7 +530,10 @@ impl<A: BlockingActor> BlockingCtx<A> {
                     ControlSignal::UserShutdown => {
                         self.ctrl.borrow_mut().draining_shutdown = true;
                     }
-                    ControlSignal::NodeDown(nd) => {
+                    ControlSignal::NodeDown(id, nd) => {
+                        if !self.accept_node_down(id) {
+                            continue;
+                        }
                         self.clear_meta();
                         return Ok(BlockingEvent::NodeDown(nd));
                     }
@@ -675,6 +724,11 @@ impl<A: BlockingActor> BlockingCtx<A> {
         while let Some(sig) = self.anchor.mailbox().pop_control() {
             match sig {
                 ControlSignal::Kill => return ExitReason::Kill,
+                ControlSignal::LinkedExit(ref exit) if exit.reason == ExitReason::Kill => {
+                    if self.anchor.header().accept_linked_exit(exit.source) {
+                        return ExitReason::Kill;
+                    }
+                }
                 ControlSignal::Unreachable => return ExitReason::Unreachable,
                 ControlSignal::Quit(r) => return r,
                 _ => {}
@@ -689,6 +743,12 @@ impl<A: BlockingActor> BlockingCtx<A> {
                 ControlSignal::Kill => {
                     self.record_kill_stop();
                     return Some(ExitReason::Kill);
+                }
+                ControlSignal::LinkedExit(ref exit) if exit.reason == ExitReason::Kill => {
+                    if self.anchor.header().accept_linked_exit(exit.source) {
+                        self.record_kill_stop();
+                        return Some(ExitReason::Kill);
+                    }
                 }
                 ControlSignal::Unreachable => {
                     self.record_stop_reason(ExitReason::Unreachable);
@@ -874,10 +934,16 @@ impl<A: BlockingActor> BlockingMailEndpoint for BlockingCtx<A> {
                                 )),
                             });
                             break;
+                        } else {
+                            // `WL-B3`: Consume pending/suppressed accounting even when
+                            // `trap_exit == false` ignores a `Normal` linked exit so
+                            // `pending_linked_exits` never leaks and future abnormal
+                            // exits are never falsely suppressed.
+                            let _ = self.anchor.header().accept_linked_exit(exit.source);
                         }
                     }
-                    ControlSignal::NodeDown(nd) => {
-                        deferred_keep.push_back(ControlSignal::NodeDown(nd));
+                    ControlSignal::NodeDown(id, nd) => {
+                        deferred_keep.push_back(ControlSignal::NodeDown(id, nd));
                     }
                 }
             }
@@ -937,5 +1003,121 @@ impl<A: BlockingActor> BlockingMailEndpoint for BlockingCtx<A> {
 impl<A: BlockingActor> Drop for BlockingCtx<A> {
     fn drop(&mut self) {
         self.cleanup_node_monitors();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actor::Exit;
+    use crate::config::ActorSystemConfig;
+    use crate::id::{ActorId, CodecId, ProtocolId, ProtocolVersion};
+    use crate::mailbox::WakeSlot;
+    use crate::protocol::{Payload, stable_protocol_id};
+
+    enum UnitBlockingProto {}
+
+    impl Protocol for UnitBlockingProto {
+        const WIRE_NAME: &'static str = "raf.test.blocking.unit";
+        const PROTOCOL_ID: ProtocolId = stable_protocol_id(Self::WIRE_NAME);
+        const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+        const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+        type BlockingMessage = ();
+        fn into_blocking_message(_: Payload<Self>, _: Option<RawReplyRoute>) {}
+    }
+
+    struct DummyBlocking;
+    impl BlockingActor for DummyBlocking {
+        type Protocol = UnitBlockingProto;
+        fn run(&mut self, _ctx: &mut BlockingCtx<Self>) {}
+    }
+
+    #[test]
+    fn wl_b3_and_wl_b6_blocking_ctx_early_linked_kill_and_normal_wait_response_accounting() {
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+
+        // 1. `WL-B6`: `check_early_control_before_start` must abort immediately on
+        //    active `LinkedExit(Kill)` (while ignoring a suppressed one).
+        let addr1 = sys.allocate_actor_addr();
+        let (strong1, anchor1) =
+            HostAnchor::<UnitBlockingProto, ()>::allocate_for_system_with_policy(
+                addr1,
+                None,
+                crate::config::MailboxPolicy::StrictFifo,
+                WakeSlot::new_blocking(),
+                (),
+                &sys,
+            );
+        let weak1 = strong1.weak_header();
+        let ctx1 =
+            BlockingCtx::<DummyBlocking>::new(addr1, anchor1, weak1.clone(), sys.internal_view());
+        let killer_addr = ActorAddr::new(sys.node_id(), ActorId::new(9999));
+        weak1.push_control(ControlSignal::LinkedExit(Exit {
+            source: killer_addr,
+            reason: ExitReason::Kill,
+        }));
+        assert_eq!(
+            ctx1.check_early_control_before_start(),
+            Some(ExitReason::Kill)
+        );
+        drop(ctx1);
+        drop(strong1);
+
+        // 2. `WL-B3`: `wait_for_any_response` must call `accept_linked_exit` when
+        //    ignoring `Normal` `LinkedExit` under `trap_exit = false` so
+        //    `pending_linked_exits` / `suppressed_linked_exits` drop to 0.
+        let addr2 = sys.allocate_actor_addr();
+        let (strong2, anchor2) =
+            HostAnchor::<UnitBlockingProto, ()>::allocate_for_system_with_policy(
+                addr2,
+                None,
+                crate::config::MailboxPolicy::StrictFifo,
+                WakeSlot::new_blocking(),
+                (),
+                &sys,
+            );
+        let weak2 = strong2.weak_header();
+        let ctx2 =
+            BlockingCtx::<DummyBlocking>::new(addr2, anchor2, weak2.clone(), sys.internal_view());
+
+        let (peer_strong, peer_anchor) =
+            HostAnchor::<UnitBlockingProto, ()>::allocate_for_system_with_policy(
+                sys.allocate_actor_addr(),
+                None,
+                crate::config::MailboxPolicy::StrictFifo,
+                WakeSlot::new_blocking(),
+                (),
+                &sys,
+            );
+        let peer_weak = peer_strong.weak_header();
+        LocalWeakHeader::link_pair(&weak2, &peer_weak);
+        peer_anchor.header().notify_terminated(&ExitReason::Normal);
+        assert_eq!(ctx2.anchor.header().pending_linked_exit_count(), 1);
+
+        let mid = ctx2
+            .requester
+            .allocate(crate::request::pending::QuotaClass::User, None, None)
+            .unwrap();
+        ctx2.anchor.mailbox().push_response(ResponseEnvelope::new(
+            mid,
+            None,
+            Priority::Normal,
+            Ok(Box::new(42u32)),
+        ));
+        let (idx, res) = ctx2.wait_for_any_response(&[mid]).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(*res.unwrap().downcast::<u32>().unwrap(), 42u32);
+        assert_eq!(
+            ctx2.anchor.header().pending_linked_exit_count(),
+            0,
+            "WL-B3: Normal LinkedExit ignored during wait_response must clear pending_linked_exits"
+        );
+        assert_eq!(ctx2.anchor.header().suppressed_linked_exit_count(), 0);
+
+        drop(ctx2);
+        drop(strong2);
+        drop(peer_strong);
+        drop(peer_anchor);
+        sys.shutdown_blocking().unwrap();
     }
 }

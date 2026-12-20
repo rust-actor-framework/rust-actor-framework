@@ -274,7 +274,7 @@ Use `reason.is_abnormal()` when deciding whether link failure propagation applie
 
 ### 5.2 One-Way `Monitor` vs Bidirectional `Link`
 
-- **`ctx.monitor(&target)`** or **`ctx.spawn_monitored(child)`**: One-way observation. When the target terminates, the watcher receives `on_watched_down(&mut self, ctx, Down { source, reason, monitor_id })`. Ordered delivery follows earlier business messages by default; use `ctx.monitor_urgent(&target)` when the notification must bypass ordinary backlog.
+- **`ctx.monitor(&target)` / `ctx.watch(&target)`** (and **`ctx.spawn_monitored(child)` / `ctx.spawn_watched(child)`**): One-way observation. When the target terminates, the watcher receives `on_watched_down(&mut self, ctx, Down { source, reason, monitor_id })`. Ordered delivery follows earlier business messages by default; use `ctx.monitor_urgent(&target)` / `ctx.watch_urgent(&target)` when the notification must bypass ordinary backlog, and `ctx.demonitor(id)` / `ctx.unwatch(id)` to cancel. The `#[inline(always)]` `watch*` / `unwatch*` aliases (`watch`, `watch_urgent`, `unwatch`, `watch_node`, `unwatch_node`, `spawn_watched`, `spawn_watched_with_options`) are available consistently across `Context`, `BlockingCtx`, `AsyncClient`, `ScopedActor`, `ActorCompanion`, and `Probe`.
 - **`ctx.link(&target)`** or **`ctx.spawn_linked(child)`**: Bidirectional lifecycle coupling. An abnormal peer exit normally propagates to the linked actor. Supervisors can override `on_linked_down(&mut self, ctx, exit: Exit)` to intercept it. A blocking actor can instead call `ctx.set_trap_exit(true)` to receive the event in its pull loop.
 
 ## 6. State Machines with `Stash<P>` and Generation-Based Idle Timeouts

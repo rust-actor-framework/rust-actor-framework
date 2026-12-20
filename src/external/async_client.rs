@@ -1075,7 +1075,7 @@ impl AsyncClient {
     }
 
     /// Synonym for [`Self::monitor`].
-    #[inline]
+    #[inline(always)]
     pub fn watch<P: Protocol>(&self, who: &ActorRef<P>) -> MonitorId {
         self.monitor(who)
     }
@@ -1104,6 +1104,12 @@ impl AsyncClient {
                 w.wake();
             }
         }
+    }
+
+    /// Synonym for [`Self::demonitor`].
+    #[inline(always)]
+    pub fn unwatch(&self, id: MonitorId) {
+        self.demonitor(id);
     }
 
     /// Awaits the [`Down`] notification for a specific [`MonitorId`].
@@ -1246,6 +1252,12 @@ impl AsyncClient {
         id
     }
 
+    /// Synonym for [`Self::monitor_node`].
+    #[inline(always)]
+    pub fn watch_node(&self, node_id: NodeId) -> NodeMonitorId {
+        self.monitor_node(node_id)
+    }
+
     /// Cancels a previously registered node monitor, releasing its quota slot.
     pub fn demonitor_node(&self, id: NodeMonitorId) {
         if is_local_node_tagged(id.as_u64())
@@ -1272,6 +1284,12 @@ impl AsyncClient {
                 w.wake();
             }
         }
+    }
+
+    /// Synonym for [`Self::demonitor_node`].
+    #[inline(always)]
+    pub fn unwatch_node(&self, id: NodeMonitorId) {
+        self.demonitor_node(id);
     }
 
     /// Awaits the [`NodeDown`] notification for a specific [`NodeMonitorId`].

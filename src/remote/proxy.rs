@@ -1507,13 +1507,16 @@ impl ProxyControlBlock {
     }
 
     /// Sends a control frame targeting this remote exported actor (`KillActor`,
-    /// `LinkEstablish`, etc.) on the unbounded control fast lane.
-    pub(crate) fn send_control_frame(&self, frame: WireFrame) {
+    /// `LinkEstablish`, `LinkExited`, etc.) on the unbounded control fast lane.
+    ///
+    /// Returns `true` if the frame was dispatched or buffered onto this proxy,
+    /// or `false` if the proxy is already permanently `Closed`.
+    pub(crate) fn send_control_frame(&self, frame: WireFrame) -> bool {
         {
             let guard = self.ready_conn.read().unwrap_or_else(|p| p.into_inner());
             if let Some(ref conn) = *guard {
                 if conn.send_control_frame(&frame).is_ok() {
-                    return;
+                    return true;
                 }
                 let retired = conn.is_writes_retired();
                 let expected_nonce = conn.peer_nonce();
@@ -1528,7 +1531,7 @@ impl ProxyControlBlock {
                             &frame,
                         );
                 }
-                return;
+                return true;
             }
         }
         let ready_conn = {
@@ -1543,15 +1546,15 @@ impl ProxyControlBlock {
                         None,
                         &frame,
                     );
-                    return;
+                    return true;
                 }
                 ProxyConnState::Connecting {
                     pending_controls, ..
                 } => {
                     pending_controls.push(frame);
-                    return;
+                    return true;
                 }
-                ProxyConnState::Closed(_) => return,
+                ProxyConnState::Closed(_) => return false,
             }
         };
         if let Some(conn) = ready_conn
@@ -1563,11 +1566,12 @@ impl ProxyControlBlock {
                 .remote_manager()
                 .send_control_frame_to_peer_nonce(self.addr.node_id, conn.peer_nonce(), &frame);
         }
+        true
     }
 
     /// Sends an idempotent remote `KillActor` control frame for this exported actor.
     pub(crate) fn kill(&self) {
-        self.send_control_frame(WireFrame::KillActor {
+        let _ = self.send_control_frame(WireFrame::KillActor {
             target_exported: self.addr.actor_id,
             export_gen: self.export_gen,
         });
@@ -1576,30 +1580,18 @@ impl ProxyControlBlock {
     /// Installs a one-way `monitor` from a local actor (`EventActor` or
     /// `BlockingActor`) onto this remote proxy.
     ///
-    /// Registers the cancel hook on `watcher` BEFORE inserting into
-    /// `pcb.state.monitors`, paired with a `SeqCst` `cancelled` flag so
-    /// concurrent `demonitor`, watcher exit, or `ProxyDown` can never leak a
-    /// stale monitor entry or double-deliver `Down` (`V02-H15`).
+    /// Pre-registers a weak proxy handle on `watcher` BEFORE inserting into
+    /// `pcb.state.monitors`, followed by a post-insert liveness re-check on
+    /// `watcher` so concurrent `demonitor`, watcher exit, or `ProxyDown` can
+    /// never leak a stale monitor entry or double-deliver `Down` (`V02-H15`,
+    /// zero per-monitor `Arc`/`Box` allocations via `WL-P2`).
     pub(crate) fn install_monitor_from_actor(
         self: &Arc<Self>,
         watcher: &LocalWeakHeader,
         monitor_id: MonitorId,
         priority: Priority,
     ) {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel_flag = Arc::clone(&cancelled);
-        let weak_pcb = Arc::downgrade(self);
-        if !watcher.try_register_remote_monitor_cancel(
-            monitor_id,
-            Box::new(move || {
-                cancel_flag.store(true, Ordering::SeqCst);
-                if let Some(pcb) = weak_pcb.upgrade() {
-                    pcb.remove_monitor_entry(monitor_id)
-                } else {
-                    false
-                }
-            }),
-        ) {
+        if !watcher.try_register_remote_monitor(monitor_id, Arc::downgrade(self)) {
             return;
         }
 
@@ -1623,7 +1615,7 @@ impl ProxyControlBlock {
         self.dispatch_deferred_control(deferred);
 
         if let Some(reason) = already_closed {
-            if watcher.unregister_remote_monitor_cancel(monitor_id) {
+            if watcher.unregister_remote_monitor(monitor_id) {
                 watcher.push_ordered_down(
                     Down {
                         source: self.addr,
@@ -1636,10 +1628,9 @@ impl ProxyControlBlock {
             return;
         }
 
-        // Dekker re-check: if `demonitor` or watcher termination fired before
+        // Step 3 re-check: if `demonitor` or watcher termination fired before
         // we inserted into `st.monitors`, remove the entry now and trigger GC.
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if cancelled.load(Ordering::SeqCst) {
+        if !watcher.is_remote_monitor_registered(monitor_id) {
             self.remove_monitor_entry(monitor_id);
         }
     }
@@ -1843,13 +1834,27 @@ impl ProxyControlBlock {
                     watcher.push_ordered_down(down, priority);
                 }
                 ProxyMonitorEntry::Callback { priority, cb } => {
-                    cb(down, priority);
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        cb(down, priority);
+                    }))
+                    .is_err()
+                    {
+                        log::error!(
+                            "remote proxy monitor callback panicked during termination of {}",
+                            self.addr
+                        );
+                    }
                 }
             }
         }
 
         for (_id, cb) in callbacks {
-            cb(&reason);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(&reason))).is_err() {
+                log::error!(
+                    "remote proxy on_terminate callback panicked during termination of {}",
+                    self.addr
+                );
+            }
         }
     }
 
@@ -1972,7 +1977,16 @@ impl ProxyControlBlock {
             registry.release_connecting_quota(self.addr.node_id, frames, bytes);
         }
         for (_id, cb) in callbacks {
-            cb(&ExitReason::Unreachable);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cb(&ExitReason::Unreachable);
+            }))
+            .is_err()
+            {
+                log::error!(
+                    "remote proxy on_terminate callback panicked during GC of {}",
+                    self.addr
+                );
+            }
         }
     }
 }
@@ -4938,6 +4952,117 @@ mod tests {
         );
 
         drop(proxy);
+        cli.shutdown().await.unwrap();
+        srv.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wl_b6_proxy_terminate_and_gc_survive_panicking_callbacks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::error::ExitReason;
+
+        struct PanicTestEchoActor;
+        impl Actor for PanicTestEchoActor {
+            type Protocol = EchoProto;
+        }
+        impl HandlerDispatch for PanicTestEchoActor {
+            const IS_SYNC: bool = true;
+            fn dispatch_sync(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                _payload: Payload<EchoProto>,
+                _reply_route: Option<RawReplyRoute>,
+            ) {
+            }
+            async fn dispatch_async(
+                &mut self,
+                _ctx: &mut Context<Self>,
+                _payload: Payload<EchoProto>,
+                _reply_route: Option<RawReplyRoute>,
+            ) {
+            }
+        }
+
+        let srv = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        let cli = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+
+        let ep = srv
+            .open(ListenConfig::tcp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+            )))
+            .await
+            .unwrap();
+        let ep_b = srv
+            .open(ListenConfig::tcp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+            )))
+            .await
+            .unwrap();
+        let actor_a = srv.spawn_ready(PanicTestEchoActor).await.unwrap();
+        let actor_b = srv.spawn_ready(PanicTestEchoActor).await.unwrap();
+        srv.publish(actor_a.clone(), ep).await.unwrap();
+        srv.publish(actor_b.clone(), ep_b).await.unwrap();
+
+        // 1. `ProxyControlBlock::terminate` must survive a panicking monitor callback
+        //    and a panicking `on_terminate` callback, still notifying all remaining ones.
+        let proxy_a = cli.remote_actor::<EchoProto>(ep.addr).await.unwrap();
+        let pcb_a = cli
+            .remote_manager()
+            .proxy_registry()
+            .get_existing(proxy_a.addr())
+            .expect("proxy_a tracked");
+
+        let mon_ok = Arc::new(AtomicBool::new(false));
+        let mon_ok_c = Arc::clone(&mon_ok);
+        let term_ok = Arc::new(AtomicBool::new(false));
+        let term_ok_c = Arc::clone(&term_ok);
+
+        pcb_a.install_monitor_callback(
+            crate::actor::lifecycle::allocate_monitor_id(),
+            Priority::Normal,
+            Box::new(|_, _| panic!("deliberate monitor callback panic")),
+        );
+        pcb_a.install_monitor_callback(
+            crate::actor::lifecycle::allocate_monitor_id(),
+            Priority::Normal,
+            Box::new(move |_, _| mon_ok_c.store(true, Ordering::SeqCst)),
+        );
+        let _ = pcb_a.attach_on_terminate(|_| panic!("deliberate terminate callback panic"));
+        let _ = pcb_a.attach_on_terminate(move |_| term_ok_c.store(true, Ordering::SeqCst));
+
+        pcb_a.terminate(ExitReason::Normal);
+        assert!(
+            mon_ok.load(Ordering::SeqCst),
+            "remaining monitor callback must run even if an earlier callback panics"
+        );
+        assert!(
+            term_ok.load(Ordering::SeqCst),
+            "remaining on_terminate callback must run even if an earlier callback panics"
+        );
+
+        // 2. `ProxyControlBlock::maybe_unwatch_and_gc` must also survive panicking
+        //    `on_terminate` callbacks and invoke all remaining ones.
+        let proxy_b = cli.remote_actor::<EchoProto>(ep_b.addr).await.unwrap();
+        let pcb_b = cli
+            .remote_manager()
+            .proxy_registry()
+            .get_existing(proxy_b.addr())
+            .expect("proxy_b tracked");
+        let gc_ok = Arc::new(AtomicBool::new(false));
+        let gc_ok_c = Arc::clone(&gc_ok);
+        let _ = pcb_b.attach_on_terminate(|_| panic!("deliberate gc callback panic"));
+        let _ = pcb_b.attach_on_terminate(move |_| gc_ok_c.store(true, Ordering::SeqCst));
+
+        drop(proxy_b);
+        assert!(
+            gc_ok.load(Ordering::SeqCst),
+            "remaining on_terminate callback must run during maybe_unwatch_and_gc"
+        );
+
+        drop(proxy_a);
         cli.shutdown().await.unwrap();
         srv.shutdown().await.unwrap();
     }

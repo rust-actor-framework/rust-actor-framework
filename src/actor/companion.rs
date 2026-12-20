@@ -180,16 +180,34 @@ impl<P: Protocol> ActorCompanion<P> {
         monitor_local_actor(&self.weak_header, target, Priority::Normal)
     }
 
+    /// Synonym for [`Self::monitor`].
+    #[inline(always)]
+    pub fn watch<Q: Protocol>(&self, target: &ActorRef<Q>) -> MonitorId {
+        self.monitor(target)
+    }
+
     /// Registers an urgent (`Priority::High`) monitor from this companion onto `target`.
     #[inline]
     pub fn monitor_urgent<Q: Protocol>(&self, target: &ActorRef<Q>) -> MonitorId {
         monitor_local_actor(&self.weak_header, target, Priority::High)
     }
 
+    /// Synonym for [`Self::monitor_urgent`].
+    #[inline(always)]
+    pub fn watch_urgent<Q: Protocol>(&self, target: &ActorRef<Q>) -> MonitorId {
+        self.monitor_urgent(target)
+    }
+
     /// Cancels a previously registered monitor on this companion.
     #[inline]
     pub fn demonitor(&self, id: MonitorId) {
         demonitor_local_actor(&self.weak_header, id);
+    }
+
+    /// Synonym for [`Self::demonitor`].
+    #[inline(always)]
+    pub fn unwatch(&self, id: MonitorId) {
+        self.demonitor(id);
     }
 
     /// Non-blocking poll for the next [`CompanionEvent<P>`] (suitable for game
@@ -235,7 +253,7 @@ impl<P: Protocol> ActorCompanion<P> {
                         return Some(CompanionEvent::Stop(reason));
                     }
                 }
-                ControlSignal::NodeDown(_) => {}
+                ControlSignal::NodeDown(_, _) => {}
             }
         }
 

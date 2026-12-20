@@ -9,6 +9,9 @@ The initial public GitHub and crates.io release is `0.3.0`.
 
 ## [Unreleased]
 
+### Added
+- Added complete `#[inline(always)]` `watch*` / `unwatch*` aliases mirroring `monitor*` / `demonitor*` across every endpoint (`Context`, `BlockingCtx`, `AsyncClient`, `ScopedActor`, `ActorCompanion`, and `Probe`): `watch`, `watch_urgent`, `unwatch`, `watch_node`, `unwatch_node`, `spawn_watched`, and `spawn_watched_with_options`.
+
 ### Changed
 - Optimized the native `wincode` (`CodecId::WINCODE = 2`) and Serde bridge (`CodecId::WINCODE_SERDE = 3`) adapters with zero wire-format changes and no relaxation of frame or collection safety limits:
   - Replaced `WincodeCodec::encode`'s per-field `BytesMut::extend_from_slice` wrapper with `wire_buf::write_wincode_exact` writing directly into `BytesMut` spare capacity via wincode's trusted slice writer (keeping `native_wincode` `#![forbid(unsafe_code)]`, cutting nested `book` encode latency by ~67% and `tick` encode latency by ~14%).
@@ -36,6 +39,12 @@ The initial public GitHub and crates.io release is `0.3.0`.
   - Lazily allocated `BoundedIoWriteQueue` backing storage (`BoundedMpmcRing` / `ConcurrentQueue`) on first outbound write and deferred plain-TCP `BytesMut` read-buffer and writer batch allocations until first readability/write, cutting idle server RSS by ~64% (`63.0 -> 22.5 KiB/conn`).
   - Cached parsed `Arc<rustls::RootCertStore>` across cloned `TlsCaBundle` instances, boxed `TlsClientConfigKind::Standard` with cached `OnceLock<Arc<rustls::ClientConfig>>`, and added `TlsClientConfig::build_rustls_config()`.
   - Isolated `TcpConnInner` hot writer and lifecycle atomics onto separate 64-byte cache lines and added an IP-literal fast path to `UdpEndpoint::connect_host`.
+- Optimized one-way `watch`/`monitor` and bidirectional `link` lifecycle paths with zero new `unsafe` code:
+  - Upgraded `ControlBlockHeader`'s `monitors` and `on_terminate` storage to hybrid `Small(Vec)` (<= 8 inline) / `Large(Box<HashMap>)` with a fast deterministic local-ID hasher, eliminating `O(M)` linear scans under `lifecycle_mu` (~45× faster `demonitor` at 10,000 watchers).
+  - Stored local actor monitors inline via `MonitorSink::Actor(LocalWeakHeader)` and stored remote proxy monitors as weak `Weak<ProxyControlBlock>` handles in `outgoing_remote_monitors`, achieving **0 heap allocations per op** on both local and remote actor `monitor`/`demonitor` churn (~38% lower latency) and cutting `spawn_monitored` churn latency by ~49%.
+  - Compacted `LifecycleAttachments` by lazily boxing `outgoing_monitors`, `outgoing_remote_monitors`, `links`, and cold race/suppression tables (`LifecycleRareState`), eliminating upfront `RandomState` initialization on ordinary lifecycle attachments.
+  - Removed redundant `edge_counts` / `peer_edge_counts` hash maps in `LinkSessionTable`, shrank secondary index keys from 24 B to 16 B, and used lock-free `is_terminated()` fast checks (~47% faster remote `link`/`unlink` churn).
+  - Indexed `RemoteManager`'s node monitors by peer `NodeId` (`NodeMonitorIndex`) for `O(K_peer)` disconnect fan-out and replaced `Context`/`BlockingCtx` `Arc<Mutex<HashSet<NodeMonitorId>>>` with single-actor lazy `Option<HashSet<NodeMonitorId>>`.
 
 ### Fixed
 - Tightened the fixed-layout `HashMap` / `BTreeMap` fast-path condition to require both key and value wire widths to be non-zero (`kf > 0 && vf > 0`), ensuring mixed non-zero/ZST maps always enforce RAF's cumulative zero-byte work budget.
@@ -58,6 +67,13 @@ The initial public GitHub and crates.io release is `0.3.0`.
   - Fixed `SpaceWaiterSlot` byte-budget wakeup checks so 0-byte UDP datagram waiters (`needed_bytes == 0`) still wake whenever `avail_frames > 0` even when `avail_bytes == 0` or `rem_bytes` reaches `0`.
   - Passed `conn_graceful_retire_rx` into `TcpServer::bind_broker`'s `finish_accepted_stream` TLS handshake and `NewConnection` delivery so stalled handshakes abort immediately upon graceful broker exit.
   - Marked `write_queue.close()` when `SystemShutdown` interrupts `bounded_graceful_shutdown_write` so `TcpWriterHandle::is_closed()` never remains `false` after both pumps exit.
+- Fixed six `watch` / `monitor` / `link` lifecycle and concurrency bugs with deterministic regression coverage (`tests/watch_link_regressions.rs` and module unit tests):
+  - Routed `LinkSessionTable`'s local exit hook `WireFrame::LinkExited` through the proxy before `remove_link`, ensuring `Connecting` proxies queue `LinkExited` strictly behind `LinkEstablish` (preventing permanent remote zombie links and lost crash propagation) and keeping `Ready` deliveries scoped to `bound_peer_nonce`.
+  - Guarded `LinkSessionTable::establish_outbound` against already-terminated and concurrently terminating local actors so `LinkEstablish` is never transmitted after `LinkExited` without a trailing teardown.
+  - Updated `BlockingCtx::wait_for_any_response` (and `Probe`) to call `accept_linked_exit` when ignoring `ExitReason::Normal` linked exits under `trap_exit = false`, preventing permanent `pending_linked_exits` leaks and false suppression of subsequent abnormal exits.
+  - Detached monitor callbacks from surviving (e.g., cross-system) targets when `ScopedActor::wait_down_inner` observes full shutdown and added post-install shutdown re-checks to `ScopedActor::{monitor, monitor_node}`.
+  - Carried `NodeMonitorId` in internal `ControlSignal::NodeDown` so `Context::{demonitor_node, unwatch_node}` and `BlockingCtx::{demonitor_node, unwatch_node}` suppress already-queued `NodeDown` notifications consistently with `demonitor` and `unlink`.
+  - Aborted `BlockingCtx::check_early_control_before_start` (and `inspect_closed_control_reason`) on active `LinkedExit(Kill)` matching event actors, and wrapped `ProxyControlBlock::{terminate, maybe_unwatch_and_gc}` callback loops in `catch_unwind`.
   - Replaced `yield_now()` busy spins during TCP/UDP shutdown active-enqueuer draining with sleep-armed `writer_notified()` waits, bounded per-turn `WriteAck` / `UdpEvent::Sent` draining to 64 entries so continuous ack traffic cannot starve inbound reads, and corrected `UdpConfig::reuse_address` default documentation.
 
 ## [0.3.1] - 2026-12-19

@@ -652,7 +652,10 @@ async fn run_actor_running_and_exit<A>(
                                 ControlSignal::UserShutdown => {
                                     draining_shutdown = true;
                                 }
-                                ControlSignal::NodeDown(nd) => {
+                                ControlSignal::NodeDown(id, nd) => {
+                                    if !ctx.accept_node_down(id) {
+                                        continue;
+                                    }
                                     ctx.clear_current_meta();
                                     let res = catch_unwind(AssertUnwindSafe(|| {
                                         let _guard = EventActorContextGuard::enter();
@@ -1253,7 +1256,10 @@ where
                     ControlSignal::UserShutdown => {
                         *draining_shutdown = true;
                     }
-                    ControlSignal::NodeDown(nd) => {
+                    ControlSignal::NodeDown(id, nd) => {
+                        if !ctx.accept_node_down(id) {
+                            continue;
+                        }
                         ctx.clear_current_meta();
                         let res = catch_unwind(AssertUnwindSafe(|| {
                             let _guard = EventActorContextGuard::enter();
@@ -1813,7 +1819,10 @@ where
                     && !ctx.has_unstashed();
                 return (true, idle.then_some(ExitReason::UserShutdown));
             }
-            ControlSignal::NodeDown(nd) => {
+            ControlSignal::NodeDown(id, nd) => {
+                if !ctx.accept_node_down(id) {
+                    return (true, None);
+                }
                 ctx.clear_current_meta();
                 let res = catch_unwind(AssertUnwindSafe(|| {
                     let _guard = EventActorContextGuard::enter();

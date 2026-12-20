@@ -530,7 +530,7 @@ pub(crate) struct InitTransfer<A: Actor> {
     idle_generation: u64,
     idle_state: Option<Box<IdleState<A>>>,
     unstashed_front: Option<Box<UnstashedFront<A::Protocol>>>,
-    node_monitors: Option<Arc<Mutex<HashSet<NodeMonitorId>>>>,
+    node_monitors: Option<HashSet<NodeMonitorId>>,
     intervals: Option<Vec<Weak<RepeatingCancelState>>>,
 }
 
@@ -548,7 +548,7 @@ pub struct Context<A: Actor> {
     idle_active: Cell<bool>,
     idle_generation: Cell<u64>,
     idle_state: RefCell<Option<Box<IdleState<A>>>>,
-    node_monitors: RefCell<Option<Arc<Mutex<HashSet<NodeMonitorId>>>>>,
+    node_monitors: RefCell<Option<HashSet<NodeMonitorId>>>,
     intervals: RefCell<Option<Vec<Weak<RepeatingCancelState>>>>,
     pending_quit: Cell<Option<ExitReason>>,
     /// Present only on the temporary `Context<A>` view passed into `spawn_with` /
@@ -663,7 +663,9 @@ impl<A: Actor> Context<A> {
             *self.unstashed_front.borrow_mut() = Some(front);
             self.has_unstashed.set(true);
         }
-        if let Some(nm) = guard.node_monitors.take() {
+        if let Some(nm) = guard.node_monitors.take()
+            && !nm.is_empty()
+        {
             *self.node_monitors.borrow_mut() = Some(nm);
         }
         if let Some(iv) = guard.intervals.take()
@@ -776,7 +778,7 @@ impl<A: Actor> Context<A> {
     }
 
     /// Synonym for [`Self::monitor`].
-    #[inline]
+    #[inline(always)]
     pub fn watch<P: Protocol>(&self, who: &ActorRef<P>) -> MonitorId {
         self.monitor(who)
     }
@@ -788,10 +790,22 @@ impl<A: Actor> Context<A> {
         monitor_local_actor(&self.live().self_header, who, Priority::High)
     }
 
+    /// Synonym for [`Self::monitor_urgent`].
+    #[inline(always)]
+    pub fn watch_urgent<P: Protocol>(&self, who: &ActorRef<P>) -> MonitorId {
+        self.monitor_urgent(who)
+    }
+
     /// Cancels a single `monitor` subscription identified by `id`.
     #[inline]
     pub fn demonitor(&self, id: MonitorId) {
         demonitor_local_actor(&self.live().self_header, id);
+    }
+
+    /// Synonym for [`Self::demonitor`].
+    #[inline(always)]
+    pub fn unwatch(&self, id: MonitorId) {
+        self.demonitor(id);
     }
 
     /// Establishes a symmetric, idempotent bidirectional `link` between this
@@ -822,46 +836,59 @@ impl<A: Actor> Context<A> {
         if node_id == b.system.node_id() {
             return id;
         }
-        let nm = Arc::clone(
-            self.node_monitors
-                .borrow_mut()
-                .get_or_insert_with(|| Arc::new(Mutex::new(HashSet::new()))),
-        );
-        nm.lock().unwrap_or_else(|p| p.into_inner()).insert(id);
+        self.node_monitors
+            .borrow_mut()
+            .get_or_insert_with(HashSet::new)
+            .insert(id);
         let weak_hdr = b.self_weak.weak_header();
-        let weak_monitors = Arc::downgrade(&nm);
         b.system.register_node_monitor(
             id,
             node_id,
             Box::new(move |nd| {
-                if let Some(set) = weak_monitors.upgrade() {
-                    set.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-                }
-                weak_hdr.push_control(ControlSignal::NodeDown(nd));
+                weak_hdr.push_control(ControlSignal::NodeDown(id, nd));
             }),
         );
         id
     }
 
-    /// Cancels a previously registered node disconnect monitor.
+    /// Synonym for [`Self::monitor_node`].
+    #[inline(always)]
+    pub fn watch_node(&self, node_id: NodeId) -> NodeMonitorId {
+        self.monitor_node(node_id)
+    }
+
+    /// Cancels a previously registered node disconnect monitor and suppresses
+    /// any already-queued [`NodeDown`](crate::actor::NodeDown) for `id` (`WL-B5`).
     pub fn demonitor_node(&self, id: NodeMonitorId) {
         let b = self.live();
-        if let Some(ref nm) = *self.node_monitors.borrow() {
-            nm.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        if let Some(ref mut nm) = *self.node_monitors.borrow_mut() {
+            nm.remove(&id);
         }
         b.system.demonitor_node(id);
+    }
+
+    /// Synonym for [`Self::demonitor_node`].
+    #[inline(always)]
+    pub fn unwatch_node(&self, id: NodeMonitorId) {
+        self.demonitor_node(id);
+    }
+
+    /// Consumes an active node monitor registration when popping
+    /// `ControlSignal::NodeDown(id, _)`. Returns `false` if `demonitor_node` /
+    /// `unwatch_node` already cancelled `id` (`WL-B5`).
+    #[inline]
+    pub(crate) fn accept_node_down(&self, id: NodeMonitorId) -> bool {
+        self.node_monitors
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|nm| nm.remove(&id))
     }
 
     pub(crate) fn cleanup_node_monitors(&self) {
         if let Some(b) = &self.binding
             && let Some(nm) = self.node_monitors.borrow_mut().take()
         {
-            let ids: Vec<NodeMonitorId> = nm
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .drain()
-                .collect();
-            for id in ids {
+            for id in nm {
                 b.system.demonitor_node(id);
             }
         }
@@ -995,6 +1022,18 @@ impl<A: Actor> Context<A> {
         self.spawn_monitored_with_options(actor, SpawnOptions::default())
     }
 
+    /// Synonym for [`Self::spawn_monitored`].
+    #[inline(always)]
+    pub fn spawn_watched<C>(
+        &self,
+        actor: C,
+    ) -> Result<(ActorRef<C::Protocol>, MonitorId), ActorError>
+    where
+        C: Actor + HandlerDispatch,
+    {
+        self.spawn_monitored(actor)
+    }
+
     /// Atomically spawns `actor` with explicit [`SpawnOptions`] and installs a
     /// one-way ordered [`Self::monitor`] **before** the child actor's task is
     /// scheduled on Tokio (`R4-BUG-08`).
@@ -1012,6 +1051,19 @@ impl<A: Actor> Context<A> {
             monitor_id = self.monitor(child);
         })?;
         Ok((child_ref, monitor_id))
+    }
+
+    /// Synonym for [`Self::spawn_monitored_with_options`].
+    #[inline(always)]
+    pub fn spawn_watched_with_options<C>(
+        &self,
+        actor: C,
+        opts: SpawnOptions,
+    ) -> Result<(ActorRef<C::Protocol>, MonitorId), ActorError>
+    where
+        C: Actor + HandlerDispatch,
+    {
+        self.spawn_monitored_with_options(actor, opts)
     }
 
     /// Spawns a child dedicated-thread [`BlockingActor`] on the same [`ActorSystem`].

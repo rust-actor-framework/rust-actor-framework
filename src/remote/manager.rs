@@ -525,6 +525,66 @@ struct DefaultTlsClientEntry {
     default_sni: Option<String>,
 }
 
+/// Peer-indexed `monitor_node` table providing `O(1)` insert/demonitor and
+/// `O(K_peer)` disconnect drain without scanning unrelated peers (`WL-P6`).
+#[derive(Default)]
+struct NodeMonitorIndex {
+    by_peer: HashMap<NodeId, HashMap<NodeMonitorId, NodeDownDeliveryFn>>,
+    id_to_peer: HashMap<NodeMonitorId, NodeId>,
+}
+
+impl NodeMonitorIndex {
+    fn insert(&mut self, id: NodeMonitorId, target_node: NodeId, deliver: NodeDownDeliveryFn) {
+        if let Some(old_peer) = self.id_to_peer.insert(id, target_node)
+            && let Some(bucket) = self.by_peer.get_mut(&old_peer)
+        {
+            bucket.remove(&id);
+            if bucket.is_empty() {
+                self.by_peer.remove(&old_peer);
+            }
+        }
+        self.by_peer
+            .entry(target_node)
+            .or_default()
+            .insert(id, deliver);
+    }
+
+    fn remove(&mut self, id: NodeMonitorId) {
+        if let Some(peer) = self.id_to_peer.remove(&id)
+            && let Some(bucket) = self.by_peer.get_mut(&peer)
+        {
+            bucket.remove(&id);
+            if bucket.is_empty() {
+                self.by_peer.remove(&peer);
+            }
+        }
+    }
+
+    fn take_for_peer(&mut self, node_id: NodeId) -> Vec<NodeDownDeliveryFn> {
+        let Some(bucket) = self.by_peer.remove(&node_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(bucket.len());
+        for (id, cb) in bucket {
+            self.id_to_peer.remove(&id);
+            out.push(cb);
+        }
+        out
+    }
+
+    fn drain_all(&mut self) -> Vec<(NodeId, NodeDownDeliveryFn)> {
+        self.id_to_peer.clear();
+        let mut out = Vec::new();
+        for (nid, bucket) in self.by_peer.drain() {
+            out.reserve(bucket.len());
+            for (_, cb) in bucket {
+                out.push((nid, cb));
+            }
+        }
+        out
+    }
+}
+
 /// Manages all remote listeners, peer connections, deduplication state, and
 /// `monitor_node(NodeId)` subscriptions for an [`ActorSystem`].
 pub(crate) struct RemoteManager {
@@ -536,8 +596,8 @@ pub(crate) struct RemoteManager {
     /// Monotonic dial generation for in-flight outbound `Connecting` attempts
     /// targeting a known `NodeId` (used by S25 third-node lazy connect & `monitor_node`).
     connecting_nodes: Mutex<HashMap<NodeId, u64>>,
-    /// Active node-down watchers keyed by `NodeMonitorId`.
-    node_monitors: Mutex<HashMap<NodeMonitorId, (NodeId, NodeDownDeliveryFn)>>,
+    /// Active node-down watchers indexed by peer `NodeId` (`WL-P6`).
+    node_monitors: Mutex<NodeMonitorIndex>,
     /// Maps known remote `AdvertisedEndpoint`s to connected peer `NodeId`s for
     /// connection reuse on `RemoteTarget::Advertised`.
     endpoint_to_peer: Mutex<HashMap<AdvertisedEndpoint, NodeId>>,
@@ -582,7 +642,7 @@ impl RemoteManager {
             listener_order: Mutex::new(Vec::new()),
             peers: RwLock::new(HashMap::new()),
             connecting_nodes: Mutex::new(HashMap::new()),
-            node_monitors: Mutex::new(HashMap::new()),
+            node_monitors: Mutex::new(NodeMonitorIndex::default()),
             endpoint_to_peer: Mutex::new(HashMap::new()),
             host_to_peer: Mutex::new(HashMap::new()),
             reaping_peers: Mutex::new(HashMap::new()),
@@ -4180,7 +4240,7 @@ impl RemoteManager {
                 || routed_live;
             if live {
                 let mut mons = self.node_monitors.lock().unwrap_or_else(|p| p.into_inner());
-                mons.insert(id, (target_node, deliver));
+                mons.insert(id, target_node, deliver);
                 return;
             }
             false
@@ -4197,18 +4257,12 @@ impl RemoteManager {
     /// Cancels a previously registered node monitor.
     pub(crate) fn demonitor_node(&self, id: NodeMonitorId) {
         let mut mons = self.node_monitors.lock().unwrap_or_else(|p| p.into_inner());
-        mons.remove(&id);
+        mons.remove(id);
     }
 
     fn take_node_monitors_for_peer(&self, node_id: NodeId) -> Vec<NodeDownDeliveryFn> {
         let mut mons = self.node_monitors.lock().unwrap_or_else(|p| p.into_inner());
-        let ids: Vec<NodeMonitorId> = mons
-            .iter()
-            .filter_map(|(id, (target, _))| if *target == node_id { Some(*id) } else { None })
-            .collect();
-        ids.into_iter()
-            .filter_map(|id| mons.remove(&id).map(|(_, cb)| cb))
-            .collect()
+        mons.take_for_peer(node_id)
     }
 
     fn dispatch_node_down(matching: Vec<NodeDownDeliveryFn>, node_id: NodeId, error: ActorError) {
@@ -4265,7 +4319,7 @@ impl RemoteManager {
         // after shutdown!
         let residual_monitors: Vec<(NodeId, NodeDownDeliveryFn)> = {
             let mut mons = self.node_monitors.lock().unwrap_or_else(|p| p.into_inner());
-            mons.drain().map(|(_, pair)| pair).collect()
+            mons.drain_all()
         };
         for (nid, cb) in residual_monitors {
             cb(NodeDown {

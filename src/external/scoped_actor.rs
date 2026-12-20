@@ -409,11 +409,33 @@ impl ScopedActor {
                 }
             }),
         );
+
+        // `WL-B4`: Re-check after installing the callback so concurrent system
+        // shutdown never leaks an orphaned monitor entry or endpoint quota.
+        if self.system.is_fully_shutdown() {
+            self.drain_inbox();
+            let detach = {
+                let mut map = self.monitors.borrow_mut();
+                if map.get(&id).is_some_and(|slot| slot.delivered.is_none()) {
+                    map.remove(&id)
+                } else {
+                    None
+                }
+            };
+            if let Some(mut slot) = detach {
+                if !slot.quota_released {
+                    slot.quota_released = true;
+                    self.release_monitor_quota();
+                }
+                slot.target.remove_monitor_entry(id);
+                return MonitorId::new(id.as_u64() | SHUTDOWN_TAG);
+            }
+        }
         id
     }
 
     /// Synonym for [`Self::monitor`].
-    #[inline]
+    #[inline(always)]
     pub fn watch<P: Protocol>(&self, who: &ActorRef<P>) -> MonitorId {
         self.monitor(who)
     }
@@ -431,6 +453,12 @@ impl ScopedActor {
             }
             slot.target.remove_monitor_entry(id);
         }
+    }
+
+    /// Synonym for [`Self::demonitor`].
+    #[inline(always)]
+    pub fn unwatch(&self, id: MonitorId) {
+        self.demonitor(id);
     }
 
     /// Blocks the current thread until [`Down`] arrives for `id`.
@@ -516,6 +544,10 @@ impl ScopedActor {
                         removed.quota_released = true;
                         self.release_monitor_quota();
                     }
+                    drop(map);
+                    // `WL-B4`: Detach callback from surviving (e.g. cross-system)
+                    // target strictly outside the borrow before returning.
+                    removed.target.remove_monitor_entry(id);
                     return Err(RequestError::SystemShutdown);
                 }
             }
@@ -569,7 +601,35 @@ impl ScopedActor {
                 }
             }),
         );
+
+        // `WL-B4`: Re-check after registration so concurrent shutdown never
+        // leaves an orphaned node-monitor slot or leaked quota.
+        if self.system.is_shutting_down() {
+            self.drain_inbox();
+            let detach = {
+                let mut map = self.node_monitors.borrow_mut();
+                if map.get(&id).is_some_and(|slot| slot.delivered.is_none()) {
+                    map.remove(&id)
+                } else {
+                    None
+                }
+            };
+            if let Some(mut slot) = detach {
+                self.system.demonitor_node(id);
+                if !slot.quota_released {
+                    slot.quota_released = true;
+                    self.release_monitor_quota();
+                }
+                return NodeMonitorId::new(id.as_u64() | SHUTDOWN_TAG);
+            }
+        }
         id
+    }
+
+    /// Synonym for [`Self::monitor_node`].
+    #[inline(always)]
+    pub fn watch_node(&self, node_id: NodeId) -> NodeMonitorId {
+        self.monitor_node(node_id)
     }
 
     /// Cancels a previously registered node monitor and releases its quota.
@@ -587,6 +647,12 @@ impl ScopedActor {
             slot.quota_released = true;
             self.release_monitor_quota();
         }
+    }
+
+    /// Synonym for [`Self::demonitor_node`].
+    #[inline(always)]
+    pub fn unwatch_node(&self, id: NodeMonitorId) {
+        self.demonitor_node(id);
     }
 
     /// Blocks until [`NodeDown`] arrives for `id`.
@@ -656,6 +722,8 @@ impl ScopedActor {
                         removed.quota_released = true;
                         self.release_monitor_quota();
                     }
+                    drop(map);
+                    self.system.demonitor_node(id);
                     return Err(RequestError::SystemShutdown);
                 }
             }

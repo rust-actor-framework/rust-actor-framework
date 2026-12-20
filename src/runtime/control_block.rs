@@ -31,6 +31,7 @@
 use std::any::TypeId;
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ptr::NonNull;
@@ -45,6 +46,8 @@ use crate::mailbox::{
     ActorMailbox, ControlSignal, Envelope, Priority, PushOutcome, ResponseEnvelope, WakeSlot,
 };
 use crate::protocol::Protocol;
+#[cfg(feature = "remote")]
+use crate::remote::proxy::ProxyControlBlock;
 use crate::runtime::ActorSystem;
 use crate::runtime::system::ActorSystemInner;
 
@@ -540,39 +543,177 @@ pub(crate) type TerminateCallback = Box<dyn FnOnce(&ExitReason) + Send + 'static
 /// Callback delivering an ordered `Down` notification to a monitoring endpoint.
 pub(crate) type DownDeliveryFn = Box<dyn FnOnce(Down, Priority) + Send + 'static>;
 
+/// Fast deterministic hasher for locally-allocated monotonic `u64` IDs
+/// (`MonitorId`, `AttachmentId`). Never exposed to untrusted remote keys.
+#[derive(Default)]
+pub(crate) struct LocalIdHasher(u64);
+
+impl Hasher for LocalIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = x ^ (x >> 32);
+    }
+}
+
+type LocalIdMap<K, V> = HashMap<K, V, BuildHasherDefault<LocalIdHasher>>;
+type LocalIdSet<K> = HashSet<K, BuildHasherDefault<LocalIdHasher>>;
+
+/// Inline linear-storage threshold before `MonitorStorage` / `TerminateStorage`
+/// automatically upgrade to an `O(1)` hash table (`WL-P1`).
+const SMALL_ATTACHMENT_INLINE_LIMIT: usize = 8;
+
+/// Delivery destination for a local `monitor` subscription (`WL-P3`):
+/// stores actor-to-actor watchers inline without boxing a closure.
+pub(crate) enum MonitorSink {
+    Actor(LocalWeakHeader),
+    Callback(DownDeliveryFn),
+}
+
 /// Single `monitor` subscription stored on the observed target actor.
 pub(crate) struct MonitorEntry {
     pub(crate) monitor_id: MonitorId,
     pub(crate) priority: Priority,
-    pub(crate) deliver_down: DownDeliveryFn,
+    pub(crate) sink: MonitorSink,
 }
 
-/// Cold lifecycle attachment collections lazily heap-allocated on first
-/// `monitor`, `link`, or `attach_on_terminate` call so ordinary actors incur
-/// zero `HashMap`/`HashSet` `RandomState` initialization or inline struct bloat.
-pub(crate) struct LifecycleAttachments {
-    pub(crate) on_terminate: Vec<(AttachmentId, TerminateCallback)>,
-    /// Incoming watchers observing THIS actor (notified when we terminate).
-    pub(crate) monitors: Vec<MonitorEntry>,
-    /// Outgoing monitors THIS actor installed on other targets (`MonitorId -> Weak(target)`),
-    /// matching CAF `incoming_edges_` for O(1) `demonitor` and automatic exit cleanup.
-    pub(crate) outgoing_monitors: HashMap<MonitorId, LocalWeakHeader>,
-    /// Cancellation callbacks for outgoing monitors targeting remote proxies.
-    /// Returns `true` if the monitor was cleanly removed before the proxy
-    /// closed (so no `Down` will ever arrive), or `false` if a `Down` may
-    /// already be in flight and must be suppressed (`R2-BUG-05`).
-    #[cfg(feature = "remote")]
-    pub(crate) outgoing_remote_monitors:
-        HashMap<MonitorId, Box<dyn FnOnce() -> bool + Send + 'static>>,
-    /// Symmetric weak links (`peer_addr -> Weak(peer)`).
-    pub(crate) links: HashMap<ActorAddr, LocalWeakHeader>,
+/// Hybrid `Small(Vec)` / `Large(Box<HashMap>)` storage for incoming monitors:
+/// zero hash overhead for typical 1..=8 watchers, strict `O(1)` removal at high
+/// fan-out (`WL-P1`).
+pub(crate) enum MonitorStorage {
+    Small(Vec<MonitorEntry>),
+    Large(Box<LocalIdMap<MonitorId, (Priority, MonitorSink)>>),
+}
+
+impl MonitorStorage {
+    #[inline]
+    const fn new() -> Self {
+        Self::Small(Vec::new())
+    }
+
+    #[inline]
+    fn insert(&mut self, entry: MonitorEntry) {
+        match self {
+            Self::Small(vec) => {
+                if vec.len() < SMALL_ATTACHMENT_INLINE_LIMIT {
+                    vec.push(entry);
+                } else {
+                    let mut map = LocalIdMap::with_capacity_and_hasher(
+                        vec.len() + 1,
+                        BuildHasherDefault::<LocalIdHasher>::default(),
+                    );
+                    for existing in vec.drain(..) {
+                        map.insert(existing.monitor_id, (existing.priority, existing.sink));
+                    }
+                    map.insert(entry.monitor_id, (entry.priority, entry.sink));
+                    *self = Self::Large(Box::new(map));
+                }
+            }
+            Self::Large(map) => {
+                map.insert(entry.monitor_id, (entry.priority, entry.sink));
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, monitor_id: MonitorId) -> Option<MonitorEntry> {
+        match self {
+            Self::Small(vec) => vec
+                .iter()
+                .position(|m| m.monitor_id == monitor_id)
+                .map(|pos| vec.swap_remove(pos)),
+            Self::Large(map) => map
+                .remove(&monitor_id)
+                .map(|(priority, sink)| MonitorEntry {
+                    monitor_id,
+                    priority,
+                    sink,
+                }),
+        }
+    }
+}
+
+/// Hybrid `Small(Vec)` / `Large(Box<HashMap>)` storage for `attach_on_terminate`
+/// callbacks (`WL-P1`).
+pub(crate) enum TerminateStorage {
+    Small(Vec<(AttachmentId, TerminateCallback)>),
+    Large(Box<LocalIdMap<AttachmentId, TerminateCallback>>),
+}
+
+impl TerminateStorage {
+    #[inline]
+    const fn new() -> Self {
+        Self::Small(Vec::new())
+    }
+
+    #[inline]
+    fn insert(&mut self, id: AttachmentId, cb: TerminateCallback) {
+        match self {
+            Self::Small(vec) => {
+                if vec.len() < SMALL_ATTACHMENT_INLINE_LIMIT {
+                    vec.push((id, cb));
+                } else {
+                    let mut map = LocalIdMap::with_capacity_and_hasher(
+                        vec.len() + 1,
+                        BuildHasherDefault::<LocalIdHasher>::default(),
+                    );
+                    for (existing_id, existing_cb) in vec.drain(..) {
+                        map.insert(existing_id, existing_cb);
+                    }
+                    map.insert(id, cb);
+                    *self = Self::Large(Box::new(map));
+                }
+            }
+            Self::Large(map) => {
+                map.insert(id, cb);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, id: AttachmentId) -> Option<TerminateCallback> {
+        match self {
+            Self::Small(vec) => vec
+                .iter()
+                .position(|(existing, _)| *existing == id)
+                .map(|pos| vec.swap_remove(pos).1),
+            Self::Large(map) => map.remove(&id),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(vec) => vec.len(),
+            Self::Large(map) => map.len(),
+        }
+    }
+}
+
+/// Rarely-used race/suppression tables lazily allocated only when immediate
+/// `Down`s, `demonitor` races, or `LinkedExit`/`unlink` suppression occur (`WL-P4`).
+#[derive(Default)]
+pub(crate) struct LifecycleRareState {
     /// Monitors on already-terminated targets whose immediate `Down` envelope
     /// is queued in this watcher's mailbox and not yet popped.
-    pub(crate) pending_immediate_downs: HashSet<MonitorId>,
+    pub(crate) pending_immediate_downs: LocalIdSet<MonitorId>,
     /// Monitors explicitly cancelled via `demonitor` AFTER the target already
     /// queued a `Down` envelope into this watcher's mailbox (CAF `disposable::dispose`
     /// parity: suppresses delivery when popped).
-    pub(crate) suppressed_downs: HashSet<MonitorId>,
+    pub(crate) suppressed_downs: LocalIdSet<MonitorId>,
     /// Count of queued `ControlSignal::LinkedExit` signals per peer still in
     /// this actor's control channel and not yet popped (`R2-BUG-05`).
     pub(crate) pending_linked_exits: HashMap<ActorAddr, usize>,
@@ -581,20 +722,68 @@ pub(crate) struct LifecycleAttachments {
     pub(crate) suppressed_linked_exits: HashMap<ActorAddr, usize>,
 }
 
+/// Cold lifecycle attachment collections lazily heap-allocated on first
+/// `monitor`, `link`, or `attach_on_terminate` call (`WL-P4`: compact ~96 B
+/// inline footprint with zero upfront `RandomState` initialization).
+pub(crate) struct LifecycleAttachments {
+    pub(crate) on_terminate: TerminateStorage,
+    /// Incoming watchers observing THIS actor (notified when we terminate).
+    pub(crate) monitors: MonitorStorage,
+    /// Outgoing monitors THIS actor installed on local targets (`MonitorId -> Weak(target)`),
+    /// matching CAF `incoming_edges_` for O(1) `demonitor` and automatic exit cleanup.
+    pub(crate) outgoing_monitors: Option<Box<LocalIdMap<MonitorId, LocalWeakHeader>>>,
+    /// Outgoing monitors THIS actor installed on remote proxies (`MonitorId -> Weak(pcb)`),
+    /// eliminating per-monitor `Arc<AtomicBool>` + boxed cancel closure allocations (`WL-P2`).
+    #[cfg(feature = "remote")]
+    pub(crate) outgoing_remote_monitors:
+        Option<Box<LocalIdMap<MonitorId, Weak<ProxyControlBlock>>>>,
+    /// Symmetric weak links (`peer_addr -> Weak(peer)`).
+    /// Intentionally boxed behind `Option` so non-linked actors pay 8 B instead
+    /// of 48 B + `RandomState::new()` inside `LifecycleAttachments`.
+    #[allow(clippy::box_collection)]
+    pub(crate) links: Option<Box<HashMap<ActorAddr, LocalWeakHeader>>>,
+    /// Cold suppression / in-flight race counters allocated only when needed (`WL-P4`).
+    pub(crate) rare: Option<Box<LifecycleRareState>>,
+}
+
 impl LifecycleAttachments {
-    fn new() -> Self {
+    #[inline]
+    const fn new() -> Self {
         Self {
-            on_terminate: Vec::new(),
-            monitors: Vec::new(),
-            outgoing_monitors: HashMap::new(),
+            on_terminate: TerminateStorage::new(),
+            monitors: MonitorStorage::new(),
+            outgoing_monitors: None,
             #[cfg(feature = "remote")]
-            outgoing_remote_monitors: HashMap::new(),
-            links: HashMap::new(),
-            pending_immediate_downs: HashSet::new(),
-            suppressed_downs: HashSet::new(),
-            pending_linked_exits: HashMap::new(),
-            suppressed_linked_exits: HashMap::new(),
+            outgoing_remote_monitors: None,
+            links: None,
+            rare: None,
         }
+    }
+
+    #[inline]
+    fn outgoing_monitors_mut(&mut self) -> &mut LocalIdMap<MonitorId, LocalWeakHeader> {
+        self.outgoing_monitors
+            .get_or_insert_with(|| Box::new(LocalIdMap::default()))
+    }
+
+    #[cfg(feature = "remote")]
+    #[inline]
+    fn outgoing_remote_monitors_mut(
+        &mut self,
+    ) -> &mut LocalIdMap<MonitorId, Weak<ProxyControlBlock>> {
+        self.outgoing_remote_monitors
+            .get_or_insert_with(|| Box::new(LocalIdMap::default()))
+    }
+
+    #[inline]
+    fn links_mut(&mut self) -> &mut HashMap<ActorAddr, LocalWeakHeader> {
+        self.links.get_or_insert_with(|| Box::new(HashMap::new()))
+    }
+
+    #[inline]
+    fn rare_mut(&mut self) -> &mut LifecycleRareState {
+        self.rare
+            .get_or_insert_with(|| Box::new(LifecycleRareState::default()))
     }
 }
 
@@ -865,7 +1054,7 @@ impl ControlBlockHeader {
                 guard
                     .attachments_mut()
                     .on_terminate
-                    .push((id, Box::new(callback)));
+                    .insert(id, Box::new(callback));
                 return id;
             }
         };
@@ -888,14 +1077,12 @@ impl ControlBlockHeader {
                 .lifecycle_mu
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.attachments.as_mut().and_then(|att| {
-                att.on_terminate
-                    .iter()
-                    .position(|(existing, _)| *existing == id)
-                    .map(|pos| att.on_terminate.swap_remove(pos))
-            })
+            guard
+                .attachments
+                .as_mut()
+                .and_then(|att| att.on_terminate.remove(id))
         };
-        if let Some((_, cb)) = removed {
+        if let Some(cb) = removed {
             drop(cb);
             true
         } else {
@@ -915,6 +1102,28 @@ impl ControlBlockHeader {
             .map_or(0, |att| att.on_terminate.len())
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_linked_exit_count(&self) -> usize {
+        self.lifecycle_mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .attachments
+            .as_ref()
+            .and_then(|att| att.rare.as_ref())
+            .map_or(0, |r| r.pending_linked_exits.values().sum())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn suppressed_linked_exit_count(&self) -> usize {
+        self.lifecycle_mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .attachments
+            .as_ref()
+            .and_then(|att| att.rare.as_ref())
+            .map_or(0, |r| r.suppressed_linked_exits.values().sum())
+    }
+
     /// Records the final `ExitReason`, removes stale outgoing monitor/link edges
     /// on peers, and fans out `Exit`, ordered `Down`, and `attach_on_terminate`
     /// notifications strictly outside `lifecycle_mu` to prevent re-entrancy deadlocks.
@@ -928,63 +1137,105 @@ impl ControlBlockHeader {
                 return;
             }
             guard.terminated_reason = Some(reason.clone());
+            self.set_phase(ActorPhase::Terminated);
             guard.attachments.take()
         };
-        self.set_phase(ActorPhase::Terminated);
 
         let Some(att) = attachments else {
             return;
         };
 
         // 1. Remove our stale monitor entries from targets we were watching (CAF incoming_edges_).
-        for (monitor_id, target) in att.outgoing_monitors {
-            target.remove_monitor_entry(monitor_id);
+        if let Some(outgoing) = att.outgoing_monitors {
+            for (monitor_id, target) in *outgoing {
+                target.remove_monitor_entry(monitor_id);
+            }
         }
         #[cfg(feature = "remote")]
-        for (_, cancel) in att.outgoing_remote_monitors {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(cancel)).is_err() {
-                log::error!(
-                    "remote monitor cancel callback panicked during exit of {}",
-                    self.addr
-                );
+        if let Some(outgoing_remote) = att.outgoing_remote_monitors {
+            for (monitor_id, weak_pcb) in *outgoing_remote {
+                if let Some(pcb) = weak_pcb.upgrade()
+                    && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = pcb.remove_monitor_entry(monitor_id);
+                    }))
+                    .is_err()
+                {
+                    log::error!(
+                        "remote monitor cleanup panicked during exit of {}",
+                        self.addr
+                    );
+                }
             }
         }
 
         // 2. Remove symmetric backlinks on linked peers and deliver `Exit` to each peer.
-        for (_peer_addr, peer) in att.links {
-            peer.remove_link_entry(self.addr);
-            peer.push_control(ControlSignal::LinkedExit(Exit {
-                source: self.addr,
-                reason: reason.clone(),
-            }));
+        if let Some(links) = att.links {
+            for (_peer_addr, peer) in *links {
+                peer.remove_link_entry(self.addr);
+                peer.push_control(ControlSignal::LinkedExit(Exit {
+                    source: self.addr,
+                    reason: reason.clone(),
+                }));
+            }
         }
 
         // 3. Deliver ordered `Down` (via each watcher's mailbox termination barrier) to all watchers.
-        for entry in att.monitors {
+        let deliver_monitor = |monitor_id: MonitorId, priority: Priority, sink: MonitorSink| {
             let down = Down {
                 source: self.addr,
                 reason: reason.clone(),
-                monitor_id: entry.monitor_id,
+                monitor_id,
             };
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (entry.deliver_down)(down, entry.priority);
-            }))
-            .is_err()
-            {
-                log::error!(
-                    "monitor Down callback panicked during exit of {}",
-                    self.addr
-                );
+            match sink {
+                MonitorSink::Actor(watcher) => {
+                    watcher.push_ordered_down(down, priority);
+                }
+                MonitorSink::Callback(cb) => {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        cb(down, priority);
+                    }))
+                    .is_err()
+                    {
+                        log::error!(
+                            "monitor Down callback panicked during exit of {}",
+                            self.addr
+                        );
+                    }
+                }
+            }
+        };
+        match att.monitors {
+            MonitorStorage::Small(entries) => {
+                for entry in entries {
+                    deliver_monitor(entry.monitor_id, entry.priority, entry.sink);
+                }
+            }
+            MonitorStorage::Large(entries) => {
+                for (monitor_id, (priority, sink)) in *entries {
+                    deliver_monitor(monitor_id, priority, sink);
+                }
             }
         }
 
         // 4. Fire lightweight one-shot termination callbacks (`Multicaster`, registries, etc.).
-        for (_id, cb) in att.on_terminate {
+        let invoke_cb = |cb: TerminateCallback| {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(reason))).is_err() {
                 log::error!(
                     "on_terminate callback panicked during exit of {}",
                     self.addr
                 );
+            }
+        };
+        match att.on_terminate {
+            TerminateStorage::Small(cbs) => {
+                for (_id, cb) in cbs {
+                    invoke_cb(cb);
+                }
+            }
+            TerminateStorage::Large(cbs) => {
+                for (_id, cb) in *cbs {
+                    invoke_cb(cb);
+                }
             }
         }
     }
@@ -999,17 +1250,25 @@ impl ControlBlockHeader {
     /// parity).
     pub(crate) fn clear_fired_monitor(&self, monitor_id: MonitorId) -> bool {
         #[cfg(feature = "remote")]
-        let (maybe_target, maybe_remote_cancel, suppressed) = {
+        let (maybe_target, maybe_remote_target, suppressed) = {
             let mut guard = self
                 .lifecycle_mu
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(att) = guard.attachments.as_mut() {
-                att.pending_immediate_downs.remove(&monitor_id);
-                let suppressed = att.suppressed_downs.remove(&monitor_id);
+                let suppressed = if let Some(rare) = att.rare.as_mut() {
+                    rare.pending_immediate_downs.remove(&monitor_id);
+                    rare.suppressed_downs.remove(&monitor_id)
+                } else {
+                    false
+                };
                 (
-                    att.outgoing_monitors.remove(&monitor_id),
-                    att.outgoing_remote_monitors.remove(&monitor_id),
+                    att.outgoing_monitors
+                        .as_mut()
+                        .and_then(|m| m.remove(&monitor_id)),
+                    att.outgoing_remote_monitors
+                        .as_mut()
+                        .and_then(|m| m.remove(&monitor_id)),
                     suppressed,
                 )
             } else {
@@ -1023,16 +1282,25 @@ impl ControlBlockHeader {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(att) = guard.attachments.as_mut() {
-                att.pending_immediate_downs.remove(&monitor_id);
-                let suppressed = att.suppressed_downs.remove(&monitor_id);
-                (att.outgoing_monitors.remove(&monitor_id), suppressed)
+                let suppressed = if let Some(rare) = att.rare.as_mut() {
+                    rare.pending_immediate_downs.remove(&monitor_id);
+                    rare.suppressed_downs.remove(&monitor_id)
+                } else {
+                    false
+                };
+                (
+                    att.outgoing_monitors
+                        .as_mut()
+                        .and_then(|m| m.remove(&monitor_id)),
+                    suppressed,
+                )
             } else {
                 (None, false)
             }
         };
         drop(maybe_target);
         #[cfg(feature = "remote")]
-        drop(maybe_remote_cancel);
+        drop(maybe_remote_target);
         !suppressed
     }
 
@@ -1047,8 +1315,11 @@ impl ControlBlockHeader {
         let Some(att) = guard.attachments.as_mut() else {
             return true;
         };
+        let Some(rare) = att.rare.as_mut() else {
+            return true;
+        };
         if let std::collections::hash_map::Entry::Occupied(mut e) =
-            att.suppressed_linked_exits.entry(source)
+            rare.suppressed_linked_exits.entry(source)
         {
             if *e.get() > 1 {
                 *e.get_mut() -= 1;
@@ -1058,7 +1329,7 @@ impl ControlBlockHeader {
             return false;
         }
         if let std::collections::hash_map::Entry::Occupied(mut e) =
-            att.pending_linked_exits.entry(source)
+            rare.pending_linked_exits.entry(source)
         {
             if *e.get() > 1 {
                 *e.get_mut() -= 1;
@@ -1081,10 +1352,11 @@ impl ControlBlockHeader {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if guard.terminated_reason.is_none()
             && let Some(att) = guard.attachments.as_mut()
-            && let Some(pending_count) = att.pending_linked_exits.remove(&source)
+            && let Some(rare) = att.rare.as_mut()
+            && let Some(pending_count) = rare.pending_linked_exits.remove(&source)
             && pending_count > 0
         {
-            *att.suppressed_linked_exits.entry(source).or_insert(0) += pending_count;
+            *rare.suppressed_linked_exits.entry(source).or_insert(0) += pending_count;
         }
     }
 
@@ -1097,8 +1369,8 @@ impl ControlBlockHeader {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if guard.terminated_reason.is_none() {
-            let att = guard.attachments_mut();
-            *att.pending_linked_exits.entry(source).or_insert(0) += 1;
+            let rare = guard.attachments_mut().rare_mut();
+            *rare.pending_linked_exits.entry(source).or_insert(0) += 1;
         }
     }
 }
@@ -1327,9 +1599,33 @@ impl LocalWeakHeader {
         LocalStrongKeepalive { ptr: self.ptr }
     }
 
+    /// Fast lock-free check returning `true` once `notify_terminated` has
+    /// committed `terminated_reason` and transitioned phase to `Terminated`.
+    #[cfg(feature = "remote")]
+    #[inline]
+    pub(crate) fn is_terminated(&self) -> bool {
+        self.header().phase() == ActorPhase::Terminated
+    }
+
+    /// Returns the actor's final [`ExitReason`] if it has already completed
+    /// `notify_terminated`, or `None` while still live.
+    #[cfg(feature = "remote")]
+    #[inline]
+    pub(crate) fn terminated_reason(&self) -> Option<ExitReason> {
+        if !self.is_terminated() {
+            return None;
+        }
+        self.header()
+            .lifecycle_mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .terminated_reason
+            .clone()
+    }
+
     /// Removes a specific `MonitorId` entry from `self.monitors`, dropping the
-    /// removed entry (and its `DownDeliveryFn` closure) strictly outside
-    /// `lifecycle_mu` (CAF #2169 deadlock immunity).
+    /// removed entry (and its `MonitorSink`) strictly outside `lifecycle_mu`
+    /// (CAF #2169 deadlock immunity).
     ///
     /// Returns `true` if the monitor entry was still pending and removed before
     /// termination, or `false` if this target had already fired/drained it.
@@ -1340,12 +1636,10 @@ impl LocalWeakHeader {
                 .lifecycle_mu
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.attachments.as_mut().and_then(|att| {
-                att.monitors
-                    .iter()
-                    .position(|m| m.monitor_id == monitor_id)
-                    .map(|pos| att.monitors.swap_remove(pos))
-            })
+            guard
+                .attachments
+                .as_mut()
+                .and_then(|att| att.monitors.remove(monitor_id))
         };
         let found = removed.is_some();
         drop(removed);
@@ -1364,9 +1658,15 @@ impl LocalWeakHeader {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let alive = guard.terminated_reason.is_none();
             guard.attachments.as_mut().and_then(|att| {
-                let r = att.links.remove(&peer_addr);
+                let r = att
+                    .links
+                    .as_mut()
+                    .and_then(|links| links.remove(&peer_addr));
                 if r.is_some() && alive {
-                    *att.pending_linked_exits.entry(peer_addr).or_insert(0) += 1;
+                    *att.rare_mut()
+                        .pending_linked_exits
+                        .entry(peer_addr)
+                        .or_insert(0) += 1;
                 }
                 r
             })
@@ -1401,7 +1701,7 @@ impl LocalWeakHeader {
             } else {
                 w_guard
                     .attachments_mut()
-                    .outgoing_monitors
+                    .outgoing_monitors_mut()
                     .insert(monitor_id, self.clone());
                 true
             }
@@ -1410,12 +1710,8 @@ impl LocalWeakHeader {
             return;
         }
 
-        let watcher_for_cb = watcher.clone();
-        let deliver_cb: DownDeliveryFn = Box::new(move |down, prio| {
-            watcher_for_cb.push_ordered_down(down, prio);
-        });
-
-        // Step 2: Register on target or observe target already terminated.
+        // Step 2: Register inline `MonitorSink::Actor` on target (zero closure
+        // heap allocation, `WL-P3`) or observe target already terminated.
         let already_terminated = {
             let mut target_guard = self
                 .header()
@@ -1425,11 +1721,14 @@ impl LocalWeakHeader {
             if let Some(ref reason) = target_guard.terminated_reason {
                 Some(reason.clone())
             } else {
-                target_guard.attachments_mut().monitors.push(MonitorEntry {
-                    monitor_id,
-                    priority,
-                    deliver_down: deliver_cb,
-                });
+                target_guard
+                    .attachments_mut()
+                    .monitors
+                    .insert(MonitorEntry {
+                        monitor_id,
+                        priority,
+                        sink: MonitorSink::Actor(watcher.clone()),
+                    });
                 None
             }
         };
@@ -1441,13 +1740,15 @@ impl LocalWeakHeader {
                     .lifecycle_mu
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let removed = w_guard
-                    .attachments
-                    .as_mut()
-                    .and_then(|att| att.outgoing_monitors.remove(&monitor_id));
+                let removed = w_guard.attachments.as_mut().and_then(|att| {
+                    att.outgoing_monitors
+                        .as_mut()
+                        .and_then(|m| m.remove(&monitor_id))
+                });
                 if w_guard.terminated_reason.is_none() && removed.is_some() {
                     w_guard
                         .attachments_mut()
+                        .rare_mut()
                         .pending_immediate_downs
                         .insert(monitor_id);
                     (true, removed)
@@ -1480,10 +1781,11 @@ impl LocalWeakHeader {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             w_guard.terminated_reason.is_none()
-                && w_guard
-                    .attachments
-                    .as_ref()
-                    .is_some_and(|att| att.outgoing_monitors.contains_key(&monitor_id))
+                && w_guard.attachments.as_ref().is_some_and(|att| {
+                    att.outgoing_monitors
+                        .as_ref()
+                        .is_some_and(|m| m.contains_key(&monitor_id))
+                })
         };
         if !still_registered {
             self.remove_monitor_entry(monitor_id);
@@ -1509,10 +1811,10 @@ impl LocalWeakHeader {
             if let Some(ref reason) = guard.terminated_reason {
                 Some(reason.clone())
             } else {
-                guard.attachments_mut().monitors.push(MonitorEntry {
+                guard.attachments_mut().monitors.insert(MonitorEntry {
                     monitor_id,
                     priority,
-                    deliver_down,
+                    sink: MonitorSink::Callback(deliver_down),
                 });
                 return;
             }
@@ -1529,17 +1831,17 @@ impl LocalWeakHeader {
         }
     }
 
-    /// Registers a cancel callback for an outgoing remote proxy monitor so
-    /// `demonitor` and watcher exit automatically trigger `ProxyUnwatch`.
+    /// Registers a weak remote proxy handle for an outgoing monitor so
+    /// `demonitor` and watcher exit automatically trigger `ProxyUnwatch`
+    /// without allocating an `Arc<AtomicBool>` or boxed cancel closure (`WL-P2`).
     ///
     /// Returns `true` if registered while the watcher is still alive, or `false`
-    /// (dropping `cancel` without invoking it) if the watcher has already
-    /// terminated (`V02-H15`).
+    /// if the watcher has already terminated (`V02-H15`).
     #[cfg(feature = "remote")]
-    pub(crate) fn try_register_remote_monitor_cancel(
+    pub(crate) fn try_register_remote_monitor(
         &self,
         monitor_id: MonitorId,
-        cancel: Box<dyn FnOnce() -> bool + Send + 'static>,
+        proxy: Weak<ProxyControlBlock>,
     ) -> bool {
         let mut guard = self
             .header()
@@ -1548,25 +1850,43 @@ impl LocalWeakHeader {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if guard.terminated_reason.is_some() {
             drop(guard);
-            drop(cancel);
+            drop(proxy);
             return false;
         }
         let replaced = guard
             .attachments_mut()
-            .outgoing_remote_monitors
-            .insert(monitor_id, cancel);
+            .outgoing_remote_monitors_mut()
+            .insert(monitor_id, proxy);
         drop(guard);
         drop(replaced);
         true
     }
 
-    /// Removes a previously registered remote monitor cancel hook without
-    /// running it. Returns `true` if the hook was still present (i.e. neither
-    /// `demonitor` nor watcher termination had claimed it yet), recording
-    /// `pending_immediate_downs` so a subsequent `demonitor` suppresses the
-    /// immediate `Down` queued by a closed remote proxy (`R2-BUG-05`).
+    /// Returns `true` if `monitor_id` is still registered in
+    /// `outgoing_remote_monitors` on a live watcher (Step 3 re-check for `WL-P2`).
     #[cfg(feature = "remote")]
-    pub(crate) fn unregister_remote_monitor_cancel(&self, monitor_id: MonitorId) -> bool {
+    pub(crate) fn is_remote_monitor_registered(&self, monitor_id: MonitorId) -> bool {
+        let guard = self
+            .header()
+            .lifecycle_mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.terminated_reason.is_none()
+            && guard.attachments.as_ref().is_some_and(|att| {
+                att.outgoing_remote_monitors
+                    .as_ref()
+                    .is_some_and(|m| m.contains_key(&monitor_id))
+            })
+    }
+
+    /// Removes a previously registered remote proxy monitor handle without
+    /// calling `remove_monitor_entry` on the proxy. Returns `true` if the
+    /// entry was still present (i.e. neither `demonitor` nor watcher
+    /// termination had claimed it yet), recording `pending_immediate_downs` so
+    /// a subsequent `demonitor` suppresses the immediate `Down` queued by a
+    /// closed remote proxy (`R2-BUG-05`).
+    #[cfg(feature = "remote")]
+    pub(crate) fn unregister_remote_monitor(&self, monitor_id: MonitorId) -> bool {
         let removed = {
             let mut guard = self
                 .header()
@@ -1575,32 +1895,43 @@ impl LocalWeakHeader {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let alive = guard.terminated_reason.is_none();
             guard.attachments.as_mut().and_then(|att| {
-                let r = att.outgoing_remote_monitors.remove(&monitor_id);
+                let r = att
+                    .outgoing_remote_monitors
+                    .as_mut()
+                    .and_then(|m| m.remove(&monitor_id));
                 if r.is_some() && alive {
-                    att.pending_immediate_downs.insert(monitor_id);
+                    att.rare_mut().pending_immediate_downs.insert(monitor_id);
                 }
                 r
             })
         };
-        removed.is_some()
+        let found = removed.is_some();
+        drop(removed);
+        found
     }
 
     /// Cancels a single `monitor` subscription owned by `self` (the watcher).
     pub(crate) fn demonitor_from_watcher(&self, monitor_id: MonitorId) {
         #[cfg(feature = "remote")]
-        let (maybe_target, maybe_remote_cancel) = {
+        let (maybe_target, maybe_remote_target) = {
             let mut guard = self
                 .header()
                 .lifecycle_mu
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(att) = guard.attachments.as_mut() {
-                if att.pending_immediate_downs.remove(&monitor_id) {
-                    att.suppressed_downs.insert(monitor_id);
+                if let Some(rare) = att.rare.as_mut()
+                    && rare.pending_immediate_downs.remove(&monitor_id)
+                {
+                    rare.suppressed_downs.insert(monitor_id);
                 }
                 (
-                    att.outgoing_monitors.remove(&monitor_id),
-                    att.outgoing_remote_monitors.remove(&monitor_id),
+                    att.outgoing_monitors
+                        .as_mut()
+                        .and_then(|m| m.remove(&monitor_id)),
+                    att.outgoing_remote_monitors
+                        .as_mut()
+                        .and_then(|m| m.remove(&monitor_id)),
                 )
             } else {
                 (None, None)
@@ -1614,10 +1945,14 @@ impl LocalWeakHeader {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(att) = guard.attachments.as_mut() {
-                if att.pending_immediate_downs.remove(&monitor_id) {
-                    att.suppressed_downs.insert(monitor_id);
+                if let Some(rare) = att.rare.as_mut()
+                    && rare.pending_immediate_downs.remove(&monitor_id)
+                {
+                    rare.suppressed_downs.insert(monitor_id);
                 }
-                att.outgoing_monitors.remove(&monitor_id)
+                att.outgoing_monitors
+                    .as_mut()
+                    .and_then(|m| m.remove(&monitor_id))
             } else {
                 None
             }
@@ -1633,25 +1968,36 @@ impl LocalWeakHeader {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if guard.terminated_reason.is_none() {
-                guard.attachments_mut().suppressed_downs.insert(monitor_id);
+                guard
+                    .attachments_mut()
+                    .rare_mut()
+                    .suppressed_downs
+                    .insert(monitor_id);
             }
         }
         #[cfg(feature = "remote")]
-        if let Some(cancel) = maybe_remote_cancel
-            && !cancel()
-        {
-            // Proxy already terminated and pushed (or is pushing) `Down` into
-            // our mailbox: suppress delivery when popped. When `cancel()`
-            // returns `true`, the monitor was cleanly removed before closure
-            // and no `Down` can ever arrive, avoiding unbounded `suppressed_downs`
-            // growth on long-lived watchers (`R2-BUG-05`).
-            let mut guard = self
-                .header()
-                .lifecycle_mu
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.terminated_reason.is_none() {
-                guard.attachments_mut().suppressed_downs.insert(monitor_id);
+        if let Some(weak_pcb) = maybe_remote_target {
+            let removed_before_close = weak_pcb
+                .upgrade()
+                .is_some_and(|pcb| pcb.remove_monitor_entry(monitor_id));
+            if !removed_before_close {
+                // Proxy already terminated and pushed (or is pushing) `Down` into
+                // our mailbox: suppress delivery when popped. When `remove_monitor_entry`
+                // returns `true`, the monitor was cleanly removed before closure
+                // and no `Down` can ever arrive, avoiding unbounded `suppressed_downs`
+                // growth on long-lived watchers (`R2-BUG-05`).
+                let mut guard = self
+                    .header()
+                    .lifecycle_mu
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.terminated_reason.is_none() {
+                    guard
+                        .attachments_mut()
+                        .rare_mut()
+                        .suppressed_downs
+                        .insert(monitor_id);
+                }
             }
         }
     }
@@ -1696,8 +2042,8 @@ impl LocalWeakHeader {
 
             match (&g1.terminated_reason, &g2.terminated_reason) {
                 (Some(r1), None) => {
-                    let att2 = g2.attachments_mut();
-                    *att2.pending_linked_exits.entry(first.addr()).or_insert(0) += 1;
+                    let rare2 = g2.attachments_mut().rare_mut();
+                    *rare2.pending_linked_exits.entry(first.addr()).or_insert(0) += 1;
                     Some((
                         second,
                         Exit {
@@ -1707,8 +2053,8 @@ impl LocalWeakHeader {
                     ))
                 }
                 (None, Some(r2)) => {
-                    let att1 = g1.attachments_mut();
-                    *att1.pending_linked_exits.entry(second.addr()).or_insert(0) += 1;
+                    let rare1 = g1.attachments_mut().rare_mut();
+                    *rare1.pending_linked_exits.entry(second.addr()).or_insert(0) += 1;
                     Some((
                         first,
                         Exit {
@@ -1719,12 +2065,12 @@ impl LocalWeakHeader {
                 }
                 (Some(_), Some(_)) => None,
                 (None, None) => {
-                    let att1 = g1.attachments_mut();
-                    att1.links
+                    g1.attachments_mut()
+                        .links_mut()
                         .entry(second.addr())
                         .or_insert_with(|| second.clone());
-                    let att2 = g2.attachments_mut();
-                    att2.links
+                    g2.attachments_mut()
+                        .links_mut()
                         .entry(first.addr())
                         .or_insert_with(|| first.clone());
                     None
@@ -1763,22 +2109,40 @@ impl LocalWeakHeader {
             let first_dead = g1.terminated_reason.is_some();
             let second_dead = g2.terminated_reason.is_some();
             let r1 = g1.attachments.as_mut().and_then(|att| {
-                let removed = att.links.remove(&second.addr());
-                let pending = att.pending_linked_exits.remove(&second.addr()).unwrap_or(0)
-                    + usize::from(removed.is_some() && second_dead);
+                let removed = att
+                    .links
+                    .as_mut()
+                    .and_then(|links| links.remove(&second.addr()));
+                let queued_pending = att
+                    .rare
+                    .as_mut()
+                    .and_then(|rare| rare.pending_linked_exits.remove(&second.addr()))
+                    .unwrap_or(0);
+                let pending = queued_pending + usize::from(removed.is_some() && second_dead);
                 if !first_dead && pending > 0 {
-                    *att.suppressed_linked_exits
+                    *att.rare_mut()
+                        .suppressed_linked_exits
                         .entry(second.addr())
                         .or_insert(0) += pending;
                 }
                 removed
             });
             let r2 = g2.attachments.as_mut().and_then(|att| {
-                let removed = att.links.remove(&first.addr());
-                let pending = att.pending_linked_exits.remove(&first.addr()).unwrap_or(0)
-                    + usize::from(removed.is_some() && first_dead);
+                let removed = att
+                    .links
+                    .as_mut()
+                    .and_then(|links| links.remove(&first.addr()));
+                let queued_pending = att
+                    .rare
+                    .as_mut()
+                    .and_then(|rare| rare.pending_linked_exits.remove(&first.addr()))
+                    .unwrap_or(0);
+                let pending = queued_pending + usize::from(removed.is_some() && first_dead);
                 if !second_dead && pending > 0 {
-                    *att.suppressed_linked_exits.entry(first.addr()).or_insert(0) += pending;
+                    *att.rare_mut()
+                        .suppressed_linked_exits
+                        .entry(first.addr())
+                        .or_insert(0) += pending;
                 }
                 removed
             });
@@ -3666,6 +4030,72 @@ mod tests {
         });
         assert!(id_late.is_none());
         assert!(fired_late.load(Ordering::SeqCst));
+
+        drop(hdr);
+        drop(strong);
+        drop(anchor);
+    }
+
+    #[test]
+    fn wl_p1_monitor_and_terminate_storage_upgrade_small_to_large_and_fanout() {
+        let (strong, anchor) = HostAnchor::<CbProto, ()>::allocate(
+            make_addr(9001),
+            None,
+            WakeSlot::new_blocking(),
+            (),
+        );
+        let hdr = strong.weak_header();
+
+        // Exceed `SMALL_ATTACHMENT_INLINE_LIMIT` (8) for both monitors and
+        // `on_terminate` callbacks so both storages upgrade Small -> Large.
+        let mut mon_ids = Vec::new();
+        let fired_mons = Arc::new(Mutex::new(Vec::<MonitorId>::new()));
+        for i in 1..=24u64 {
+            let mid = MonitorId::new(i);
+            let out = Arc::clone(&fired_mons);
+            hdr.install_monitor_callback(
+                mid,
+                Priority::Normal,
+                Box::new(move |down, _| out.lock().unwrap().push(down.monitor_id)),
+            );
+            mon_ids.push(mid);
+        }
+        // Remove half across early, middle, and late indices.
+        for &mid in mon_ids.iter().step_by(2) {
+            assert!(hdr.remove_monitor_entry(mid));
+            assert!(!hdr.remove_monitor_entry(mid));
+        }
+
+        let mut att_ids = Vec::new();
+        let fired_atts = Arc::new(Mutex::new(Vec::<usize>::new()));
+        for i in 0..24usize {
+            let out = Arc::clone(&fired_atts);
+            let aid = hdr.attach_on_terminate(move |_| out.lock().unwrap().push(i));
+            assert!(!aid.is_none());
+            att_ids.push(aid);
+        }
+        assert_eq!(hdr.on_terminate_len(), 24);
+        for &aid in att_ids.iter().step_by(2) {
+            assert!(hdr.detach_on_terminate(aid));
+            assert!(!hdr.detach_on_terminate(aid));
+        }
+        assert_eq!(hdr.on_terminate_len(), 12);
+
+        anchor.header().notify_terminated(&ExitReason::Normal);
+        assert_eq!(hdr.on_terminate_len(), 0);
+
+        let mut got_mons = fired_mons.lock().unwrap().clone();
+        got_mons.sort_by_key(|m| m.as_u64());
+        let expected_mons: Vec<MonitorId> = (1..=24u64)
+            .filter(|i| i % 2 == 0)
+            .map(MonitorId::new)
+            .collect();
+        assert_eq!(got_mons, expected_mons);
+
+        let mut got_atts = fired_atts.lock().unwrap().clone();
+        got_atts.sort_unstable();
+        let expected_atts: Vec<usize> = (0..24usize).filter(|i| i % 2 == 1).collect();
+        assert_eq!(got_atts, expected_atts);
 
         drop(hdr);
         drop(strong);

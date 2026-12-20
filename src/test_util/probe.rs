@@ -114,14 +114,32 @@ impl<P: Protocol> Probe<P> {
         monitor_local_actor(&self.weak_header, target, Priority::Normal)
     }
 
+    /// Synonym for [`Self::monitor`].
+    #[inline(always)]
+    pub fn watch<Q: Protocol>(&self, target: &ActorRef<Q>) -> MonitorId {
+        self.monitor(target)
+    }
+
     /// Registers an urgent (`Priority::High`) monitor from this probe onto `target`.
     pub fn monitor_urgent<Q: Protocol>(&self, target: &ActorRef<Q>) -> MonitorId {
         monitor_local_actor(&self.weak_header, target, Priority::High)
     }
 
+    /// Synonym for [`Self::monitor_urgent`].
+    #[inline(always)]
+    pub fn watch_urgent<Q: Protocol>(&self, target: &ActorRef<Q>) -> MonitorId {
+        self.monitor_urgent(target)
+    }
+
     /// Cancels a previously registered monitor on this probe.
     pub fn demonitor(&self, id: MonitorId) {
         demonitor_local_actor(&self.weak_header, id);
+    }
+
+    /// Synonym for [`Self::demonitor`].
+    #[inline(always)]
+    pub fn unwatch(&self, id: MonitorId) {
+        self.demonitor(id);
     }
 
     /// Pops the next buffered message if one has already been received.
@@ -278,7 +296,10 @@ async fn run_probe_task<P: Protocol>(
                 ControlSignal::Unreachable => unreachable_shutdown = true,
                 ControlSignal::Quit(r) => break 'run r,
                 ControlSignal::UserShutdown => draining = true,
-                ControlSignal::LinkedExit(_) | ControlSignal::NodeDown(_) => {}
+                ControlSignal::LinkedExit(exit) => {
+                    let _ = anchor.header().accept_linked_exit(exit.source);
+                }
+                ControlSignal::NodeDown(_, _) => {}
             }
         }
 
@@ -350,7 +371,10 @@ async fn run_probe_task<P: Protocol>(
                         ControlSignal::Unreachable => {}
                         ControlSignal::Quit(r) => break 'run r,
                         ControlSignal::UserShutdown => draining = true,
-                        ControlSignal::LinkedExit(_) | ControlSignal::NodeDown(_) => {}
+                        ControlSignal::LinkedExit(exit) => {
+                            let _ = anchor.header().accept_linked_exit(exit.source);
+                        }
+                        ControlSignal::NodeDown(_, _) => {}
                     }
                 }
                 if anchor.mailbox().has_envelopes() {

@@ -6,7 +6,7 @@ use std::fmt;
 
 use crate::actor::{Down, Exit, NodeDown};
 use crate::error::{ExitReason, RequestError};
-use crate::id::ActorAddr;
+use crate::id::{ActorAddr, NodeMonitorId};
 use crate::protocol::{Payload, Protocol};
 use crate::request::message_id::MessageId;
 use crate::request::promise::RawReplyRoute;
@@ -292,8 +292,10 @@ pub(crate) enum ControlSignal {
     Quit(ExitReason),
     /// Link exit propagation from a linked peer.
     LinkedExit(Exit),
-    /// Remote node disconnect / unreachable notification.
-    NodeDown(NodeDown),
+    /// Remote node disconnect / unreachable notification paired with its
+    /// registration handle so `demonitor_node` / `unwatch_node` can suppress
+    /// already-queued notifications cleanly.
+    NodeDown(NodeMonitorId, NodeDown),
 }
 
 /// Response envelope delivered over an endpoint's dedicated unbounded response channel.
