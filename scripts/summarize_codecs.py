@@ -6,7 +6,17 @@ from statistics import median
 import sys
 
 
-CASES = ("tick", "book", "numbers", "words", "blob", "shared", "borrowed")
+CASES = (
+    "tick",
+    "book",
+    "numbers",
+    "numbers_12b",
+    "numbers_bare",
+    "words",
+    "blob",
+    "shared",
+    "borrowed",
+)
 PHASES = ("encode", "decode", "tcp", "mtls")
 CODECS = ("raf_binary", "wincode")
 

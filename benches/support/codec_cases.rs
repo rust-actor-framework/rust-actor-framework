@@ -148,6 +148,32 @@ bulk!(Words, Vec<u64>, 8, owned_view);
 bulk!(Blob, Vec<u8>, 1, owned_view);
 bulk!(SharedBlob, Bytes, 1, owned_view);
 
+/// Twelve-byte fixed prefix (`u64` + `u32`) before a 4 KiB `Vec<u32>`.
+///
+/// With a 4-byte length prefix (`raf_binary`), the vector payload starts at
+/// byte offset `16`; with an 8-byte length prefix (`wincode`), it starts at
+/// byte offset `20`, reversing the relative alignment of `Numbers`.
+#[derive(Clone, Debug, PartialEq, WireCodec, SchemaRead, SchemaWrite)]
+pub struct Numbers12B {
+    pub a: u64,
+    pub b: u32,
+    pub data: Vec<u32>,
+}
+
+impl WincodePayload for Numbers12B {
+    owned_view!();
+    const DEPTH: u8 = 2;
+
+    fn check_encode(&self, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
+        ctx.consume_collection_elements(self.data.len())
+    }
+
+    fn check_decode(mut src: &[u8], ctx: &mut DecodeCtx<'_>) -> Result<(), ActorError> {
+        take_slice(&mut src, 12)?;
+        WincodeCodec::check_collection(&mut src, 4, ctx)
+    }
+}
+
 // Same wire layout as SharedBlob. Borrow the slice during decoding so RAF can
 // share its backing frame when the retained slack is small enough.
 macro_rules! borrowed_view {
@@ -166,41 +192,43 @@ bulk!(BorrowedBlob, Bytes, 1, borrowed_view);
 
 // Keep request IDs, types, replies and handler bodies identical across peers.
 macro_rules! echo_protocols {
-    ($($id:literal => $name:ident, $handler:ident);+ $(;)?) => {
+    ($($id:literal => $name:ident($ty:ty), $handler:ident);+ $(;)?) => {
         #[derive(Protocol, Debug, PartialEq)]
         #[protocol(name = "bench.wire.binary", codec = "raf_binary", remote)]
         pub enum Binary {
-            $(#[variant(id = $id)] #[request(reply = $name)] $name($name),)+
+            $(#[variant(id = $id)] #[request(reply = $ty)] $name($ty),)+
         }
 
         #[derive(Protocol, Debug, PartialEq)]
         #[protocol(name = "bench.wire.wincode", codec = "wincode", remote)]
         pub enum Candidate {
-            $(#[variant(id = $id)] #[request(reply = $name)] $name($name),)+
+            $(#[variant(id = $id)] #[request(reply = $ty)] $name($ty),)+
         }
 
         struct BinaryEcho;
         impl Actor for BinaryEcho { type Protocol = Binary; }
         impl BinaryHandler for BinaryEcho {
-            $(fn $handler(&mut self, _: &mut Context<Self>, value: $name) -> $name { value })+
+            $(fn $handler(&mut self, _: &mut Context<Self>, value: $ty) -> $ty { value })+
         }
 
         struct CandidateEcho;
         impl Actor for CandidateEcho { type Protocol = Candidate; }
         impl CandidateHandler for CandidateEcho {
-            $(fn $handler(&mut self, _: &mut Context<Self>, value: $name) -> $name { value })+
+            $(fn $handler(&mut self, _: &mut Context<Self>, value: $ty) -> $ty { value })+
         }
     };
 }
 
 echo_protocols! {
-    1 => Tick, handle_tick;
-    2 => Book, handle_book;
-    3 => Numbers, handle_numbers;
-    4 => Words, handle_words;
-    5 => Blob, handle_blob;
-    6 => SharedBlob, handle_shared_blob;
-    7 => BorrowedBlob, handle_borrowed_blob;
+    1 => Tick(Tick), handle_tick;
+    2 => Book(Book), handle_book;
+    3 => Numbers(Numbers), handle_numbers;
+    4 => Words(Words), handle_words;
+    5 => Blob(Blob), handle_blob;
+    6 => SharedBlob(SharedBlob), handle_shared_blob;
+    7 => BorrowedBlob(BorrowedBlob), handle_borrowed_blob;
+    8 => Numbers12B(Numbers12B), handle_numbers12_b;
+    9 => BareNumbers(Vec<u32>), handle_bare_numbers;
 }
 
 fn credentials() -> (TlsServerConfig, TlsClientConfig) {

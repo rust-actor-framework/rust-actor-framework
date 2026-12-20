@@ -61,6 +61,12 @@ fn both_protocols_echo_over_tcp_and_mutual_tls() {
                 tag: 1,
                 data: (0..1024).collect()
             });
+            echo!(Numbers12B {
+                a: 1,
+                b: 2,
+                data: (0..1024).collect()
+            });
+            echo!((0..1024_u32).collect::<Vec<u32>>());
             echo!(Words {
                 tag: 2,
                 data: (0..131072).collect()

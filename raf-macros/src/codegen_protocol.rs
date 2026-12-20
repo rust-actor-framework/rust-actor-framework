@@ -323,8 +323,28 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                         });
                         payload_decode_arms.push(quote! {
                             #vid_const_ident => {
-                                let __req = <#req_ty as #raf::WireDecode>::wire_decode(src, ctx)?;
-                                ::core::result::Result::Ok(Self::#var_ident(__req))
+                                if let ::core::option::Option::Some(__fixed) =
+                                    <#req_ty as #raf::WireDecode>::FIXED_WIRE_SIZE
+                                {
+                                    if __fixed == 0usize {
+                                        let __units =
+                                            <#req_ty as #raf::WireDecode>::ZST_WORK_UNITS;
+                                        ctx.consume_zst_budget(
+                                            if __units == 0usize { 1usize } else { __units },
+                                        )?;
+                                    }
+                                    ctx.check_fixed_depth(
+                                        <#req_ty as #raf::WireDecode>::FIXED_WIRE_DEPTH,
+                                    )?;
+                                    let mut __r =
+                                        #raf::internal::wire_buf::FixedBufReader::take(src, __fixed)?;
+                                    let __req =
+                                        <#req_ty as #raf::WireDecode>::wire_decode_fixed(&mut __r)?;
+                                    ::core::result::Result::Ok(Self::#var_ident(__req))
+                                } else {
+                                    let __req = <#req_ty as #raf::WireDecode>::wire_decode(src, ctx)?;
+                                    ::core::result::Result::Ok(Self::#var_ident(__req))
+                                }
                             }
                         });
                     }
@@ -378,8 +398,28 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                             });
                             payload_decode_arms.push(quote! {
                                 #vid_const_ident => {
-                                    let __msg = <#ty as #raf::WireDecode>::wire_decode(src, ctx)?;
-                                    ::core::result::Result::Ok(Self::#var_ident(__msg))
+                                    if let ::core::option::Option::Some(__fixed) =
+                                        <#ty as #raf::WireDecode>::FIXED_WIRE_SIZE
+                                    {
+                                        if __fixed == 0usize {
+                                            let __units =
+                                                <#ty as #raf::WireDecode>::ZST_WORK_UNITS;
+                                            ctx.consume_zst_budget(
+                                                if __units == 0usize { 1usize } else { __units },
+                                            )?;
+                                        }
+                                        ctx.check_fixed_depth(
+                                            <#ty as #raf::WireDecode>::FIXED_WIRE_DEPTH,
+                                        )?;
+                                        let mut __r =
+                                            #raf::internal::wire_buf::FixedBufReader::take(src, __fixed)?;
+                                        let __msg =
+                                            <#ty as #raf::WireDecode>::wire_decode_fixed(&mut __r)?;
+                                        ::core::result::Result::Ok(Self::#var_ident(__msg))
+                                    } else {
+                                        let __msg = <#ty as #raf::WireDecode>::wire_decode(src, ctx)?;
+                                        ::core::result::Result::Ok(Self::#var_ident(__msg))
+                                    }
                                 }
                             });
                         }
@@ -475,8 +515,28 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                             });
                             payload_decode_arms.push(quote! {
                                 #vid_const_ident => {
-                                    let __msg = <#ty as #raf::WireDecode>::wire_decode(src, ctx)?;
-                                    ::core::result::Result::Ok(Self::#var_ident(__msg))
+                                    if let ::core::option::Option::Some(__fixed) =
+                                        <#ty as #raf::WireDecode>::FIXED_WIRE_SIZE
+                                    {
+                                        if __fixed == 0usize {
+                                            let __units =
+                                                <#ty as #raf::WireDecode>::ZST_WORK_UNITS;
+                                            ctx.consume_zst_budget(
+                                                if __units == 0usize { 1usize } else { __units },
+                                            )?;
+                                        }
+                                        ctx.check_fixed_depth(
+                                            <#ty as #raf::WireDecode>::FIXED_WIRE_DEPTH,
+                                        )?;
+                                        let mut __r =
+                                            #raf::internal::wire_buf::FixedBufReader::take(src, __fixed)?;
+                                        let __msg =
+                                            <#ty as #raf::WireDecode>::wire_decode_fixed(&mut __r)?;
+                                        ::core::result::Result::Ok(Self::#var_ident(__msg))
+                                    } else {
+                                        let __msg = <#ty as #raf::WireDecode>::wire_decode(src, ctx)?;
+                                        ::core::result::Result::Ok(Self::#var_ident(__msg))
+                                    }
                                 }
                             });
                         }

@@ -264,6 +264,24 @@ impl Mode<'_> {
             smoke,
         );
         self.compare(
+            "numbers_12b",
+            Numbers12B {
+                a: 1,
+                b: 2,
+                data: (0..1024).collect(),
+            },
+            50_000,
+            1000,
+            smoke,
+        );
+        self.compare(
+            "numbers_bare",
+            (0..1024_u32).collect::<Vec<u32>>(),
+            50_000,
+            1000,
+            smoke,
+        );
+        self.compare(
             "words",
             Words {
                 tag: 2,

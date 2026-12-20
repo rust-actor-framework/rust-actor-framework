@@ -32,16 +32,17 @@ pub(crate) const UNICAST_SEGMENTED_BYTES_THRESHOLD: usize = 16 * 1024;
 
 /// Lower byte-length bound (`8 KiB`) for 32-byte relative source/destination
 /// frame-start alignment on copied bulk primitive slices.
+///
+/// Full-frame outbound benchmarks confirm `4 KiB` regresses slightly due to
+/// extra allocator/padding work, whereas `8 KiB` through `1 MiB` achieve
+/// `+7%` to `+50%` gains on 32 B response frames (avoiding Broadwell
+/// 4K-aliasing) and `+1%` to `+40%` on 54 B request frames with zero regressions.
 pub(crate) const ALIGN_BULK_MIN_BYTES: usize = 8 * 1024;
-
-/// Upper byte-length bound (`16 KiB`) for 32-byte relative source/destination
-/// frame-start alignment on copied bulk primitive slices.
-pub(crate) const ALIGN_BULK_MAX_BYTES: usize = 16 * 1024;
 
 /// Internal pre-sizing and alignment plan returned by `raf_binary` encoders so
 /// outbound frame builders allocate the exact contiguous header + payload size
-/// in one shot and apply 32-byte relative alignment strictly inside the
-/// `8 KiB..=16 KiB` bulk-copy window.
+/// in one shot and apply 32-byte relative alignment for copied bulk primitive
+/// slices of at least `8 KiB`.
 #[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct WireEncodePlan {
@@ -50,7 +51,7 @@ pub struct WireEncodePlan {
     /// unknown and falls back to the caller's default initial capacity.
     pub contiguous_hint: Option<usize>,
     /// Optional `(body_offset, src_ptr_mod_32)` alignment target when the
-    /// payload contains a bulk little-endian primitive slice in `8 KiB..=16 KiB`.
+    /// payload contains a copied bulk little-endian primitive slice `>= 8 KiB`.
     pub align_target: Option<(usize, u8)>,
 }
 
@@ -2495,7 +2496,7 @@ mod tests {
         assert!(matches!(&large_msg, OptProto::Tail(msg) if msg.data.is_unique()));
         assert_eq!(enc.max_frame_bytes(), 256 * 1024);
 
-        // 5. Bulk alignment window strictly covers 8 KiB..=16 KiB
+        // 5. Bulk alignment window covers copied bulk slices >= 8 KiB
         let nums_4k = BulkNums {
             tag: 1,
             values: vec![1u32; 1024],
@@ -2508,9 +2509,13 @@ mod tests {
             tag: 3,
             values: vec![3u32; 4096],
         };
-        let nums_32k = BulkNums {
+        let nums_64k = BulkNums {
             tag: 4,
-            values: vec![4u32; 8192],
+            values: vec![4u32; 16384],
+        };
+        let nums_1m = BulkNums {
+            tag: 5,
+            values: vec![5u32; 262_144],
         };
         assert!(nums_4k.wire_encode_plan().align_target.is_none());
         assert_eq!(
@@ -2521,7 +2526,14 @@ mod tests {
             nums_16k.wire_encode_plan().align_target,
             Some((12, (nums_16k.values.as_ptr().addr() & 31) as u8))
         );
-        assert!(nums_32k.wire_encode_plan().align_target.is_none());
+        assert_eq!(
+            nums_64k.wire_encode_plan().align_target,
+            Some((12, (nums_64k.values.as_ptr().addr() & 31) as u8))
+        );
+        assert_eq!(
+            nums_1m.wire_encode_plan().align_target,
+            Some((12, (nums_1m.values.as_ptr().addr() & 31) as u8))
+        );
 
         // 6. Fast Vec<FixedStruct>, [u32; N], and UTF-8 String/Arc<str> roundtrips
         let recs: Vec<FixedRec> = (0..64)
@@ -2560,6 +2572,209 @@ mod tests {
         );
         assert_eq!(Arc::<str>::wire_decode(&mut rd, &mut dec2).unwrap(), arc_s);
         assert!(rd.is_empty());
+
+        sys.shutdown().await.unwrap();
+    }
+
+    #[cfg(feature = "macros")]
+    #[tokio::test]
+    async fn fixed_prefix_static_depth_and_fixed_kv_map_invariants() {
+        use std::collections::{BTreeMap, HashMap};
+
+        #[derive(Clone, Debug, PartialEq, crate::WireCodec)]
+        enum LeafEnum {
+            A,
+            B(u64),
+            C { x: i64 },
+        }
+
+        #[derive(Clone, Debug, PartialEq, crate::WireCodec)]
+        struct PrefixStruct {
+            a: u64,
+            b: u32,
+            flag: bool,
+            tag: LeafEnum,
+            vals: Vec<u32>,
+        }
+
+        #[derive(Clone, Debug, PartialEq, crate::WireCodec)]
+        struct GenericPrefix<T>(u64, u32, T);
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, crate::WireCodec)]
+        struct FixedKey {
+            shard: u16,
+            id: u64,
+        }
+
+        const {
+            assert!(matches!(LeafEnum::EXACT_ENCODE_DEPTH, Some(1)));
+            assert!(matches!(LeafEnum::EXACT_DECODE_DEPTH, Some(1)));
+            assert!(matches!(PrefixStruct::EXACT_ENCODE_DEPTH, Some(2)));
+            assert!(matches!(PrefixStruct::EXACT_DECODE_DEPTH, Some(2)));
+            assert!(matches!(
+                <GenericPrefix<Vec<u32>> as WireEncode>::EXACT_ENCODE_DEPTH,
+                Some(2)
+            ));
+            assert!(matches!(
+                <Option<String> as WireEncode>::EXACT_ENCODE_DEPTH,
+                Some(1)
+            ));
+        }
+
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+
+        // 1. Named & generic tuple fixed-prefix coalescing roundtrip + malformed prefix rejection
+        let sample = PrefixStruct {
+            a: 0x0102_0304_0506_0708,
+            b: 42,
+            flag: true,
+            tag: LeafEnum::C { x: -99 },
+            vals: vec![1, 2, 3, 4],
+        };
+        let gen_sample = GenericPrefix(99, 77, vec![10u32, 20, 30]);
+        let mut buf = BytesMut::new();
+        let mut enc = EncodeCtx::new(&sys);
+        sample.wire_encode(&mut buf, &mut enc).unwrap();
+        gen_sample.wire_encode(&mut buf, &mut enc).unwrap();
+        assert_eq!(buf.len(), (8 + 4 + 1 + 9 + 4 + 16) + (8 + 4 + 4 + 12));
+
+        let mut rd: &[u8] = &buf;
+        let mut dec = DecodeCtx::new(&sys);
+        assert_eq!(
+            PrefixStruct::wire_decode(&mut rd, &mut dec).unwrap(),
+            sample
+        );
+        assert_eq!(
+            GenericPrefix::<Vec<u32>>::wire_decode(&mut rd, &mut dec).unwrap(),
+            gen_sample
+        );
+        assert!(rd.is_empty());
+
+        // Invalid boolean inside coalesced fixed prefix must still fail cleanly
+        let mut bad_prefix = buf[..42].to_vec();
+        bad_prefix[12] = 2; // invalid bool
+        let mut bad_rd: &[u8] = &bad_prefix;
+        assert_eq!(
+            PrefixStruct::wire_decode(&mut bad_rd, &mut DecodeCtx::new(&sys))
+                .unwrap_err()
+                .code,
+            ErrorCode::SerializationFailed
+        );
+
+        // 2. Exact MAX_NESTING_DEPTH boundary preserved (depth 30 ok, 31 rejected for depth-2 struct)
+        let mut enc_ok = EncodeCtx::new(&sys);
+        enc_ok.depth = (crate::constants::MAX_NESTING_DEPTH - 2) as u8;
+        let mut dbuf = BytesMut::new();
+        sample.wire_encode(&mut dbuf, &mut enc_ok).unwrap();
+
+        let mut enc_too_deep = EncodeCtx::new(&sys);
+        enc_too_deep.depth = (crate::constants::MAX_NESTING_DEPTH - 1) as u8;
+        assert_eq!(
+            sample
+                .wire_encode(&mut BytesMut::new(), &mut enc_too_deep)
+                .unwrap_err()
+                .code,
+            ErrorCode::NestingTooDeep
+        );
+
+        let mut dec_ok = DecodeCtx::new(&sys);
+        dec_ok.depth = (crate::constants::MAX_NESTING_DEPTH - 2) as u8;
+        let mut drd: &[u8] = &dbuf;
+        assert_eq!(
+            PrefixStruct::wire_decode(&mut drd, &mut dec_ok).unwrap(),
+            sample
+        );
+
+        let mut dec_too_deep = DecodeCtx::new(&sys);
+        dec_too_deep.depth = (crate::constants::MAX_NESTING_DEPTH - 1) as u8;
+        let mut drd2: &[u8] = &dbuf;
+        assert_eq!(
+            PrefixStruct::wire_decode(&mut drd2, &mut dec_too_deep)
+                .unwrap_err()
+                .code,
+            ErrorCode::NestingTooDeep
+        );
+
+        // 3. Fixed-KV HashMap & BTreeMap fast path (primitives, structs, empty, truncated, depth)
+        let hm: HashMap<FixedKey, u64> = (0..64u64)
+            .map(|i| {
+                (
+                    FixedKey {
+                        shard: i as u16,
+                        id: i * 17,
+                    },
+                    i * 100,
+                )
+            })
+            .collect();
+        let bm: BTreeMap<u64, FixedKey> = (0..64u64)
+            .map(|i| {
+                (
+                    i * 13,
+                    FixedKey {
+                        shard: i as u16,
+                        id: i + 1,
+                    },
+                )
+            })
+            .collect();
+        let empty_hm: HashMap<u64, u64> = HashMap::new();
+        let empty_bm: BTreeMap<u64, u64> = BTreeMap::new();
+
+        let mut mbuf = BytesMut::new();
+        let mut menc = EncodeCtx::new(&sys);
+        hm.wire_encode(&mut mbuf, &mut menc).unwrap();
+        bm.wire_encode(&mut mbuf, &mut menc).unwrap();
+        empty_hm.wire_encode(&mut mbuf, &mut menc).unwrap();
+        empty_bm.wire_encode(&mut mbuf, &mut menc).unwrap();
+
+        let mut mrd: &[u8] = &mbuf;
+        let mut mdec = DecodeCtx::new(&sys);
+        assert_eq!(
+            HashMap::<FixedKey, u64>::wire_decode(&mut mrd, &mut mdec).unwrap(),
+            hm
+        );
+        assert_eq!(
+            BTreeMap::<u64, FixedKey>::wire_decode(&mut mrd, &mut mdec).unwrap(),
+            bm
+        );
+        assert!(
+            HashMap::<u64, u64>::wire_decode(&mut mrd, &mut mdec)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            BTreeMap::<u64, u64>::wire_decode(&mut mrd, &mut mdec)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(mrd.is_empty());
+
+        // Truncated fixed-KV map must fail before allocating
+        let mut forged = BytesMut::new();
+        wire_buf::put_u32_le(&mut forged, 100);
+        wire_buf::put_u64_le(&mut forged, 1);
+        let mut frd: &[u8] = &forged;
+        assert_eq!(
+            HashMap::<u64, u64>::wire_decode(&mut frd, &mut DecodeCtx::new(&sys))
+                .unwrap_err()
+                .code,
+            ErrorCode::SerializationFailed
+        );
+
+        // Fixed-KV map with depth-1 struct key: empty ok at depth 31, non-empty rejected at 31
+        let mut em_buf = BytesMut::new();
+        let mut em_enc = EncodeCtx::new(&sys);
+        em_enc.depth = (crate::constants::MAX_NESTING_DEPTH - 1) as u8;
+        HashMap::<FixedKey, u64>::new()
+            .wire_encode(&mut em_buf, &mut em_enc)
+            .unwrap();
+        assert_eq!(
+            hm.wire_encode(&mut BytesMut::new(), &mut em_enc)
+                .unwrap_err()
+                .code,
+            ErrorCode::NestingTooDeep
+        );
 
         sys.shutdown().await.unwrap();
     }

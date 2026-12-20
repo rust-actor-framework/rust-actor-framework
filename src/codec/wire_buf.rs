@@ -255,6 +255,24 @@ pub const fn inc_depth(d: u8) -> u8 {
     d.saturating_add(1)
 }
 
+/// Compile-time helper combining two optional exact static nesting depths.
+#[inline]
+pub const fn max_exact_depth(a: Option<u8>, b: Option<u8>) -> Option<u8> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x > y { x } else { y }),
+        _ => None,
+    }
+}
+
+/// Compile-time helper incrementing an optional exact static nesting depth by 1.
+#[inline]
+pub const fn inc_exact_depth(d: Option<u8>) -> Option<u8> {
+    match d {
+        Some(x) => Some(x.saturating_add(1)),
+        None => None,
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn fixed_writer_overflow() -> ! {
@@ -477,6 +495,65 @@ pub fn write_fixed_slice<T>(
     }
     // SAFETY: All `total_bytes` bytes in `[old_len..old_len + total_bytes]` were
     // initialized sequentially by `encode_elem`, and no `FixedBufWriter` survives.
+    unsafe {
+        dst.set_len(old_len + total_bytes);
+    }
+}
+
+/// Encodes a 4-byte little-endian element count followed by every element of
+/// `slice` into `dst` with a single `reserve` and a single `set_len`.
+///
+/// # Panics
+///
+/// Panics if `slice.len() > u32::MAX`, if `4 + slice.len() * elem_size`
+/// overflows, or if `encode_elem` writes a byte count different from `elem_size`.
+#[inline]
+pub fn write_fixed_len_and_slice<T>(
+    dst: &mut BytesMut,
+    slice: &[T],
+    elem_size: usize,
+    mut encode_elem: impl FnMut(&T, &mut FixedBufWriter<'_>),
+) {
+    let count_u32 = u32::try_from(slice.len()).expect("write_fixed_len_and_slice count overflow");
+    let payload_bytes = slice
+        .len()
+        .checked_mul(elem_size)
+        .expect("write_fixed_len_and_slice byte length overflow");
+    let total_bytes = 4usize
+        .checked_add(payload_bytes)
+        .expect("write_fixed_len_and_slice total byte length overflow");
+    dst.reserve(total_bytes);
+    let old_len = dst.len();
+    let base_ptr = dst.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    let len_bytes = count_u32.to_le_bytes();
+    // SAFETY: `dst.reserve(total_bytes)` guarantees `spare.len() >= total_bytes >= 4`
+    // with valid mutable provenance; `len_bytes` is stack-local and disjoint from `dst`.
+    unsafe {
+        ptr::copy_nonoverlapping(len_bytes.as_ptr(), base_ptr, 4);
+    }
+    let mut written_total = 4usize;
+    if elem_size > 0 {
+        for item in slice {
+            // SAFETY: `written_total + elem_size <= total_bytes <= spare.len()`, so
+            // `base_ptr.add(written_total)` stays strictly inside the reserved spare
+            // span with valid mutable provenance derived from `spare_capacity_mut()`.
+            let elem_ptr = unsafe { base_ptr.add(written_total) };
+            let mut writer = FixedBufWriter {
+                ptr: elem_ptr,
+                offset: 0,
+                limit: elem_size,
+                _marker: PhantomData,
+            };
+            encode_elem(item, &mut writer);
+            if writer.offset != elem_size {
+                fixed_slice_len_mismatch();
+            }
+            written_total += elem_size;
+        }
+    }
+    // SAFETY: All `total_bytes` bytes in `[old_len..old_len + total_bytes]` (4-byte
+    // length prefix plus every element) were initialized sequentially, and no
+    // `FixedBufWriter` survives.
     unsafe {
         dst.set_len(old_len + total_bytes);
     }
@@ -879,6 +956,38 @@ pub(crate) fn put_le_slice<T: SealedLePrimitive>(dst: &mut BytesMut, slice: &[T]
             byte_len,
         );
         dst.set_len(old_len + byte_len);
+    }
+}
+
+/// Writes a 4-byte little-endian element count followed by a bulk-copied
+/// contiguous slice of little-endian primitives into `dst`'s uninitialized
+/// spare tail with a single `reserve(4 + byte_len)` and single `set_len`.
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn put_le_len_and_slice<T: SealedLePrimitive>(dst: &mut BytesMut, slice: &[T]) {
+    let count_u32 = u32::try_from(slice.len()).expect("put_le_len_and_slice count overflow");
+    let byte_len = std::mem::size_of_val(slice);
+    let total_bytes = 4usize
+        .checked_add(byte_len)
+        .expect("put_le_len_and_slice total byte length overflow");
+    dst.reserve(total_bytes);
+    let old_len = dst.len();
+    let base_ptr = dst.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    let len_bytes = count_u32.to_le_bytes();
+    // SAFETY:
+    // - `T: SealedLePrimitive` is restricted to fixed-width primitives (`u8`..`f64`)
+    //   which contain zero uninitialized padding bytes.
+    // - `target_endian = "little"` guarantees native memory layout equals LE wire format.
+    // - `dst.reserve(total_bytes)` guarantees `spare.len() >= 4 + byte_len` with valid
+    //   mutable provenance over the spare tail.
+    // - `len_bytes` and `slice` are disjoint from `dst` by Rust aliasing rules.
+    // - All `4 + byte_len` bytes are initialized before `dst.set_len(old_len + total_bytes)`.
+    unsafe {
+        ptr::copy_nonoverlapping(len_bytes.as_ptr(), base_ptr, 4);
+        if byte_len > 0 {
+            ptr::copy_nonoverlapping(slice.as_ptr().cast::<u8>(), base_ptr.add(4), byte_len);
+        }
+        dst.set_len(old_len + total_bytes);
     }
 }
 
@@ -1458,5 +1567,55 @@ mod tests {
             get_le_array::<u32, 1>(&mut short).unwrap_err().code,
             ErrorCode::SerializationFailed
         );
+    }
+
+    /// Miri-verified test for merged `put_le_len_and_slice` and
+    /// `write_fixed_len_and_slice` across empty, unaligned, and panic-unwind cases.
+    #[test]
+    fn wire_buf_merged_len_and_slice_roundtrip_and_panic_safety_miri_check() {
+        let mut buf = BytesMut::new();
+        put_u8(&mut buf, 0x55); // odd offset
+
+        #[cfg(target_endian = "little")]
+        {
+            put_le_len_and_slice::<u32>(&mut buf, &[]);
+            put_le_len_and_slice(&mut buf, &[10u32, 20, 0xDEAD_BEEF, u32::MAX]);
+        }
+        write_fixed_len_and_slice::<(u64, u32)>(&mut buf, &[], 12, |_, _| unreachable!());
+        write_fixed_len_and_slice(&mut buf, &[(1u64, 2u32), (3, 4)], 12, |&(a, b), w| {
+            w.put_u64_le(a);
+            w.put_u32_le(b);
+        });
+
+        let mut rd: &[u8] = &buf;
+        assert_eq!(get_u8(&mut rd).unwrap(), 0x55);
+        #[cfg(target_endian = "little")]
+        {
+            assert_eq!(get_u32_le(&mut rd).unwrap(), 0);
+            assert_eq!(get_u32_le(&mut rd).unwrap(), 4);
+            assert_eq!(
+                get_le_vec::<u32>(&mut rd, 4).unwrap(),
+                vec![10u32, 20, 0xDEAD_BEEF, u32::MAX]
+            );
+        }
+        assert_eq!(get_u32_le(&mut rd).unwrap(), 0);
+        assert_eq!(get_u32_le(&mut rd).unwrap(), 2);
+        let mut r = FixedBufReader::take(&mut rd, 24).unwrap();
+        assert_eq!((r.get_u64_le(), r.get_u32_le()), (1, 2));
+        assert_eq!((r.get_u64_le(), r.get_u32_le()), (3, 4));
+        assert!(rd.is_empty());
+
+        // Panic unwind mid-slice must leave `buf.len()` completely unchanged.
+        let len_before = buf.len();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            write_fixed_len_and_slice(&mut buf, &[1u64, 2, 3], 8, |&v, w| {
+                if v == 2 {
+                    panic!("simulated mid-slice panic");
+                }
+                w.put_u64_le(v);
+            });
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(buf.len(), len_before);
     }
 }

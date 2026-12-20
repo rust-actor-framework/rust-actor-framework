@@ -29,7 +29,9 @@ Both protocols have the same variant IDs, handler bodies and typed replies. The 
 |---|---|
 | `tick` | 32 bytes of fixed-width numeric fields |
 | `book` | Nested order book with a data-carrying enum, optional string and 16 price levels |
-| `numbers` | Tag and 1,024 `u32` values |
+| `numbers` | 8-byte tag (`u64`) and 1,024 `u32` values (`raf_binary` offset 12, `wincode` offset 16) |
+| `numbers_12b` | 12-byte prefix (`u64` + `u32`) and 1,024 `u32` values (`raf_binary` offset 16, `wincode` offset 20; reverses alignment) |
+| `numbers_bare` | Bare `Vec<u32>` of 1,024 values with no struct prefix (`raf_binary` offset 4, `wincode` offset 8; neither is 16-byte aligned) |
 | `words` | Tag and 131,072 `u64` values (1 MiB of data) |
 | `blob` | Tag and a 1,000,000-element `Vec<u8>` |
 | `shared` | Tag and 1,000,000 bytes using the native schema's owned `Bytes` field |
@@ -40,7 +42,7 @@ Both protocols have the same variant IDs, handler bodies and typed replies. The 
 - Six trials alternate which codec runs first. Network p50 and p99 are nearest-rank quantiles for each trial. The summary uses medians of trial results. Sequential runs (`--inflight 1`) measure uncontended round trips rather than saturation throughput.
 - `codec_allocations` enables separate process-wide allocation plus reallocation counting for two trials. Network counts include runtime activity and may vary. Keep the instrumented run separate from latency measurements.
 - `--test` is a smoke check with three iterations per trial. Its timings are unsuitable for comparison.
-- Only the network cases exercise proxy pre-sizing and segmented transmission of trailing `Bytes` in `shared` and `borrowed`. Heap counts cover both nodes and may depend on frame shape and transport. The 4 KiB and 1 MiB numeric cases fall outside the proxy's 8–16 KiB alignment window.
+- Only the network cases exercise proxy pre-sizing, `>= 8 KiB` relative bulk alignment (`words` and copied `8–16 KiB` slices), and segmented transmission of trailing `Bytes` in `shared` and `borrowed`. Heap counts cover both nodes and may depend on frame shape and transport. The 4 KiB numeric cases remain below the proxy's 8 KiB alignment threshold.
 
 ## Boundaries
 

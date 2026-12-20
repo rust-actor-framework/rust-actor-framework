@@ -57,7 +57,7 @@ pub(crate) type VariantReplyPlanFn = fn(VariantId, &dyn Any) -> WireEncodePlan;
 /// Allocates an outbound frame buffer sized from `plan.contiguous_hint`
 /// (using a small fallback for unknown or oversized estimates) and applies 32-byte relative
 /// source/destination alignment strictly when `plan.align_target` is present
-/// (`8 KiB..=16 KiB` copied bulk slices).
+/// (copied bulk slices `>= 8 KiB`).
 #[inline]
 fn prepare_outbound_wire_buf(
     frame_hdr_len: usize,
