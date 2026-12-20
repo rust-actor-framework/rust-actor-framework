@@ -12,7 +12,7 @@ use bytes::BytesMut;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde::{de, ser};
-use wincode::{SchemaRead, SchemaWrite, config::DefaultConfig, io};
+use wincode::{SchemaRead, config::DefaultConfig};
 
 use crate::actor::ActorRef;
 use crate::codec::{ActorRefWireResolver, DecodeCtx, EncodeCtx, WireActorRef};
@@ -240,17 +240,50 @@ fn invalid(msg: impl fmt::Display) -> Error {
 struct Encoder<'a, 'sys> {
     dst: &'a mut BytesMut,
     ctx: &'a mut EncodeCtx<'sys>,
+    remaining_budget: usize,
     overflow: bool,
 }
 
-impl io::Writer for Encoder<'_, '_> {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) -> io::WriteResult<()> {
-        if bytes.len() > self.ctx.remaining_frame_budget(self.dst) {
-            self.overflow = true;
-            return Err(io::WriteError::WriteSizeLimit(bytes.len()));
+impl Encoder<'_, '_> {
+    #[cold]
+    #[inline(never)]
+    fn fail_overflow(&mut self) -> Error {
+        self.overflow = true;
+        Error(ActorError::new(ErrorCode::FrameTooLarge))
+    }
+
+    #[inline(always)]
+    fn reserve_budget(&mut self, bytes: usize) -> ResultOf<()> {
+        if bytes > self.remaining_budget {
+            return Err(self.fail_overflow());
         }
-        self.dst.extend_from_slice(bytes);
+        self.remaining_budget -= bytes;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn write_fixed<const N: usize>(&mut self, bytes: &[u8; N]) -> ResultOf<()> {
+        self.reserve_budget(N)?;
+        super::wire_buf::put_fixed(self.dst, bytes);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_slice(&mut self, bytes: &[u8]) -> ResultOf<()> {
+        self.reserve_budget(bytes.len())?;
+        super::wire_buf::put_bytes(self.dst, bytes);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_len_and_bytes(&mut self, bytes: &[u8]) -> ResultOf<()> {
+        let total = 8usize
+            .checked_add(bytes.len())
+            .ok_or_else(|| self.fail_overflow())?;
+        self.reserve_budget(total)?;
+        self.dst.reserve(total);
+        super::wire_buf::put_u64_le(self.dst, bytes.len() as u64);
+        super::wire_buf::put_bytes(self.dst, bytes);
         Ok(())
     }
 }
@@ -276,15 +309,41 @@ struct Compound<'a, 'b, 'sys> {
     empty: EmptyFields,
     remaining: Option<usize>,
     key_start: Option<usize>,
+    need_prealloc: bool,
 }
 
 impl Drop for Compound<'_, '_, '_> {
+    #[inline]
     fn drop(&mut self) {
         self.encoder.ctx.pop_depth();
     }
 }
 
 impl Compound<'_, '_, '_> {
+    #[inline]
+    fn prealloc_remaining(&mut self, sample_bytes: usize) {
+        self.need_prealloc = false;
+        if let Some(left) = self.remaining
+            && left > 0
+            && sample_bytes > 0
+        {
+            let est = left.saturating_mul(sample_bytes);
+            // Fixed primitives and small structs (`<= 64 B`) get exact one-shot
+            // reservation; larger variable elements are capped to avoid a single
+            // oversized leading element triggering a multi-megabyte reservation.
+            let capped = if sample_bytes <= 64 {
+                est
+            } else {
+                est.min(256 * 1024)
+            };
+            let reserve = capped.min(self.encoder.remaining_budget);
+            if reserve > 0 {
+                self.encoder.dst.reserve(reserve);
+            }
+        }
+    }
+
+    #[inline]
     fn element<T: ?Sized + Serialize>(&mut self, value: &T) -> ResultOf<()> {
         let start = self.encoder.dst.len();
         if let Some(left) = &mut self.remaining {
@@ -293,16 +352,20 @@ impl Compound<'_, '_, '_> {
                 .ok_or_else(|| invalid("too many sequence elements"))?;
         }
         value.serialize(&mut *self.encoder)?;
-        if self.encoder.dst.len() == start {
+        let wrote = self.encoder.dst.len() - start;
+        if wrote == 0 {
             if self.remaining.is_some() {
                 self.encoder.ctx.consume_zst_budget(1)?;
             } else {
                 self.empty.add(start == self.start)?;
             }
+        } else if self.need_prealloc {
+            self.prealloc_remaining(wrote);
         }
         Ok(())
     }
 
+    #[inline]
     fn finish(self) -> ResultOf<()> {
         if self.remaining.is_some_and(|n| n != 0) || self.key_start.is_some() {
             return Err(invalid("incomplete collection"));
@@ -316,9 +379,6 @@ impl Compound<'_, '_, '_> {
 
 impl<'b, 'sys> Encoder<'b, 'sys> {
     #[inline]
-    fn put<T: SchemaWrite<DefaultConfig, Src = T> + ?Sized>(&mut self, value: &T) -> ResultOf<()> {
-        wincode::serialize_into(self, value).map_err(invalid)
-    }
     fn group(
         &mut self,
         tag: Option<u32>,
@@ -332,22 +392,25 @@ impl<'b, 'sys> Encoder<'b, 'sys> {
             empty: EmptyFields::default(),
             remaining: count,
             key_start: None,
+            need_prealloc: count.is_some_and(|n| n > 1),
         };
         if let Some(id) = tag {
-            group.encoder.put(&id)?;
+            group.encoder.write_fixed(&id.to_le_bytes())?;
         }
         if let Some(n) = count {
             group.encoder.ctx.consume_collection_elements(n)?;
-            group.encoder.put(&(n as u64))?;
+            group.encoder.write_fixed(&(n as u64).to_le_bytes())?;
         }
         Ok(group)
     }
 }
 
-macro_rules! encode_scalars {
+macro_rules! encode_le_scalars {
     ($($method:ident: $t:ty),+ $(,)?) => {$(
         #[inline]
-        fn $method(self, value: $t) -> ResultOf<()> { self.put(&value) }
+        fn $method(self, value: $t) -> ResultOf<()> {
+            self.write_fixed(&value.to_le_bytes())
+        }
     )+};
 }
 
@@ -362,39 +425,59 @@ impl<'a, 'b, 'sys> ser::Serializer for &'a mut Encoder<'b, 'sys> {
     type SerializeStruct = Self::SerializeSeq;
     type SerializeStructVariant = Self::SerializeSeq;
 
+    #[inline]
     fn is_human_readable(&self) -> bool {
         false
     }
-    encode_scalars! {
-        serialize_bool: bool, serialize_char: char,
+
+    #[inline]
+    fn serialize_bool(self, value: bool) -> ResultOf<()> {
+        self.write_fixed(&[u8::from(value)])
+    }
+
+    #[inline]
+    fn serialize_char(self, value: char) -> ResultOf<()> {
+        let mut buf = [0u8; 4];
+        let encoded = value.encode_utf8(&mut buf);
+        self.write_slice(encoded.as_bytes())
+    }
+
+    encode_le_scalars! {
         serialize_u8: u8, serialize_u16: u16, serialize_u32: u32, serialize_u64: u64, serialize_u128: u128,
         serialize_i8: i8, serialize_i16: i16, serialize_i32: i32, serialize_i64: i64, serialize_i128: i128,
         serialize_f32: f32, serialize_f64: f64,
     }
 
+    #[inline]
     fn serialize_str(self, value: &str) -> ResultOf<()> {
         self.ctx.consume_collection_elements(value.len())?;
-        self.put(value)
+        self.write_len_and_bytes(value.as_bytes())
     }
+    #[inline]
     fn serialize_bytes(self, value: &[u8]) -> ResultOf<()> {
         self.ctx.consume_collection_elements(value.len())?;
-        self.put(value)
+        self.write_len_and_bytes(value)
     }
+    #[inline]
     fn serialize_unit(self) -> ResultOf<()> {
         Ok(())
     }
+    #[inline]
     fn serialize_unit_struct(self, _: &'static str) -> ResultOf<()> {
         Ok(())
     }
+    #[inline]
     fn serialize_none(self) -> ResultOf<()> {
         self.ctx.check_fixed_depth(1)?;
-        self.put(&0u8)
+        self.write_fixed(&[0u8])
     }
+    #[inline]
     fn serialize_some<T: Serialize + ?Sized>(self, v: &T) -> ResultOf<()> {
         let g = self.group(None, None)?;
-        g.encoder.put(&1u8)?;
+        g.encoder.write_fixed(&[1u8])?;
         v.serialize(&mut *g.encoder)
     }
+    #[inline]
     fn serialize_newtype_struct<T: Serialize + ?Sized>(
         self,
         _: &'static str,
@@ -403,10 +486,12 @@ impl<'a, 'b, 'sys> ser::Serializer for &'a mut Encoder<'b, 'sys> {
         let g = self.group(None, None)?;
         v.serialize(&mut *g.encoder)
     }
+    #[inline]
     fn serialize_unit_variant(self, _: &'static str, id: u32, _: &'static str) -> ResultOf<()> {
         self.ctx.check_fixed_depth(1)?;
-        self.put(&id)
+        self.write_fixed(&id.to_le_bytes())
     }
+    #[inline]
     fn serialize_newtype_variant<T: Serialize + ?Sized>(
         self,
         _: &'static str,
@@ -417,18 +502,22 @@ impl<'a, 'b, 'sys> ser::Serializer for &'a mut Encoder<'b, 'sys> {
         let g = self.group(Some(id), None)?;
         v.serialize(&mut *g.encoder)
     }
+    #[inline]
     fn serialize_seq(self, len: Option<usize>) -> ResultOf<Self::SerializeSeq> {
         self.group(
             None,
             Some(len.ok_or_else(|| invalid("a sequence must have a length"))?),
         )
     }
+    #[inline]
     fn serialize_map(self, len: Option<usize>) -> ResultOf<Self::SerializeMap> {
         self.serialize_seq(len)
     }
+    #[inline]
     fn serialize_tuple(self, _: usize) -> ResultOf<Self::SerializeTuple> {
         self.group(None, None)
     }
+    #[inline]
     fn serialize_tuple_struct(
         self,
         _: &'static str,
@@ -436,6 +525,7 @@ impl<'a, 'b, 'sys> ser::Serializer for &'a mut Encoder<'b, 'sys> {
     ) -> ResultOf<Self::SerializeTupleStruct> {
         self.group(None, None)
     }
+    #[inline]
     fn serialize_tuple_variant(
         self,
         _: &'static str,
@@ -445,9 +535,11 @@ impl<'a, 'b, 'sys> ser::Serializer for &'a mut Encoder<'b, 'sys> {
     ) -> ResultOf<Self::SerializeTupleVariant> {
         self.group(Some(id), None)
     }
+    #[inline]
     fn serialize_struct(self, _: &'static str, _: usize) -> ResultOf<Self::SerializeStruct> {
         self.group(None, None)
     }
+    #[inline]
     fn serialize_struct_variant(
         self,
         _: &'static str,
@@ -464,9 +556,11 @@ macro_rules! encode_compound {
         impl ser::$kind for Compound<'_, '_, '_> {
             type Ok = ();
             type Error = Error;
+            #[inline]
             fn $method<T: Serialize + ?Sized>(&mut self, $(_: $field,)? value: &T) -> ResultOf<()> {
                 self.element(value)
             }
+            #[inline]
             fn end(self) -> ResultOf<()> { self.finish() }
         }
     };
@@ -481,6 +575,7 @@ encode_compound!(SerializeStructVariant, serialize_field, &'static str);
 impl ser::SerializeMap for Compound<'_, '_, '_> {
     type Ok = ();
     type Error = Error;
+    #[inline]
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> ResultOf<()> {
         if self.key_start.is_some() {
             return Err(invalid("missing map value"));
@@ -495,17 +590,22 @@ impl ser::SerializeMap for Compound<'_, '_, '_> {
         self.key_start = Some(self.encoder.dst.len());
         key.serialize(&mut *self.encoder)
     }
+    #[inline]
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> ResultOf<()> {
         let start = self
             .key_start
             .take()
             .ok_or_else(|| invalid("missing map key"))?;
         value.serialize(&mut *self.encoder)?;
-        if self.encoder.dst.len() == start {
+        let wrote = self.encoder.dst.len() - start;
+        if wrote == 0 {
             self.encoder.ctx.consume_zst_budget(1)?;
+        } else if self.need_prealloc {
+            self.prealloc_remaining(wrote);
         }
         Ok(())
     }
+    #[inline]
     fn end(self) -> ResultOf<()> {
         self.finish()
     }
@@ -521,11 +621,13 @@ impl<'de, 'sys> Decoder<'_, 'de, 'sys> {
         T::get(&mut *self.src).map_err(invalid)
     }
 
+    #[inline]
     fn count(&mut self) -> ResultOf<usize> {
-        usize::try_from(self.get::<u64>()?)
+        usize::try_from(super::wire_buf::get_u64_le(self.src)?)
             .map_err(|_| ActorError::new(ErrorCode::CollectionTooLarge).into())
     }
 
+    #[inline]
     fn bytes(&mut self) -> ResultOf<&'de [u8]> {
         let count = self.count()?;
         self.ctx.check_collection_len(count, self.src.len(), 1)?;
@@ -576,6 +678,7 @@ struct Items<'a, 'b, 'de, 'sys> {
 
 impl<'de> de::SeqAccess<'de> for Items<'_, '_, 'de, '_> {
     type Error = Error;
+    #[inline]
     fn next_element_seed<T: de::DeserializeSeed<'de>>(
         &mut self,
         seed: T,
@@ -595,6 +698,7 @@ impl<'de> de::SeqAccess<'de> for Items<'_, '_, 'de, '_> {
         }
         Ok(Some(item))
     }
+    #[inline]
     fn size_hint(&self) -> Option<usize> {
         Some(self.left.min(self.decoder.src.len()))
     }
@@ -667,17 +771,18 @@ impl<'de> de::VariantAccess<'de> for Variant<'_, '_, 'de, '_> {
     }
 }
 
-macro_rules! decode_scalars {
-    ($($method:ident => $visit:ident),+ $(,)?) => {$(
+macro_rules! decode_wire_scalars {
+    ($($method:ident => $visit:ident, $reader:ident),+ $(,)?) => {$(
         #[inline]
         fn $method<V: de::Visitor<'de>>(self, visitor: V) -> ResultOf<V::Value> {
-            visitor.$visit(self.get()?)
+            visitor.$visit(super::wire_buf::$reader(self.src)?)
         }
     )+};
 }
 
 impl<'de> de::Deserializer<'de> for &mut Decoder<'_, 'de, '_> {
     type Error = Error;
+    #[inline]
     fn is_human_readable(&self) -> bool {
         false
     }
@@ -685,27 +790,45 @@ impl<'de> de::Deserializer<'de> for &mut Decoder<'_, 'de, '_> {
         Err(invalid("wincode requires a concrete type"))
     }
     serde::forward_to_deserialize_any! {identifier ignored_any}
-    decode_scalars! {
-        deserialize_bool => visit_bool, deserialize_char => visit_char,
-        deserialize_i8 => visit_i8, deserialize_i16 => visit_i16,
-        deserialize_i32 => visit_i32, deserialize_i64 => visit_i64, deserialize_i128 => visit_i128,
-        deserialize_u8 => visit_u8, deserialize_u16 => visit_u16,
-        deserialize_u32 => visit_u32, deserialize_u64 => visit_u64, deserialize_u128 => visit_u128,
-        deserialize_f32 => visit_f32, deserialize_f64 => visit_f64,
+    #[inline]
+    fn deserialize_bool<V: de::Visitor<'de>>(self, visitor: V) -> ResultOf<V::Value> {
+        visitor.visit_bool(self.get()?)
+    }
+    #[inline]
+    fn deserialize_char<V: de::Visitor<'de>>(self, visitor: V) -> ResultOf<V::Value> {
+        visitor.visit_char(self.get()?)
+    }
+    decode_wire_scalars! {
+        deserialize_i8 => visit_i8, get_i8,
+        deserialize_i16 => visit_i16, get_i16_le,
+        deserialize_i32 => visit_i32, get_i32_le,
+        deserialize_i64 => visit_i64, get_i64_le,
+        deserialize_i128 => visit_i128, get_i128_le,
+        deserialize_u8 => visit_u8, get_u8,
+        deserialize_u16 => visit_u16, get_u16_le,
+        deserialize_u32 => visit_u32, get_u32_le,
+        deserialize_u64 => visit_u64, get_u64_le,
+        deserialize_u128 => visit_u128, get_u128_le,
+        deserialize_f32 => visit_f32, get_f32_le,
+        deserialize_f64 => visit_f64, get_f64_le,
     }
 
+    #[inline]
     fn deserialize_bytes<V: de::Visitor<'de>>(self, v: V) -> ResultOf<V::Value> {
         v.visit_borrowed_bytes(self.bytes()?)
     }
+    #[inline]
     fn deserialize_byte_buf<V: de::Visitor<'de>>(self, v: V) -> ResultOf<V::Value> {
         v.visit_byte_buf(self.bytes()?.to_vec())
     }
+    #[inline]
     fn deserialize_str<V: de::Visitor<'de>>(self, v: V) -> ResultOf<V::Value> {
-        v.visit_borrowed_str(std::str::from_utf8(self.bytes()?).map_err(invalid)?)
+        v.visit_borrowed_str(super::wire_buf::validate_utf8(self.bytes()?).map_err(invalid)?)
     }
+    #[inline]
     fn deserialize_string<V: de::Visitor<'de>>(self, v: V) -> ResultOf<V::Value> {
         v.visit_string(
-            std::str::from_utf8(self.bytes()?)
+            super::wire_buf::validate_utf8(self.bytes()?)
                 .map_err(invalid)?
                 .to_owned(),
         )
@@ -839,11 +962,13 @@ impl SerdeWincodeCodec {
         ctx: &mut EncodeCtx<'_>,
     ) -> Result<(), ActorError> {
         let _scope = EncodeScopeGuard::enter(ctx);
+        let remaining_budget = ctx.remaining_frame_budget(dst);
         let mut run = Encoding {
             start: dst.len(),
             encoder: Encoder {
                 dst,
                 ctx,
+                remaining_budget,
                 overflow: false,
             },
             committed: false,
@@ -900,10 +1025,14 @@ pub(super) fn encode_without_scope<T: Serialize>(
     value: &T,
     sys: &ActorSystem,
 ) -> Result<(), ActorError> {
+    let mut dst = BytesMut::new();
+    let mut ctx = EncodeCtx::new(sys);
+    let remaining_budget = ctx.remaining_frame_budget(&dst);
     value
         .serialize(&mut Encoder {
-            dst: &mut BytesMut::new(),
-            ctx: &mut EncodeCtx::new(sys),
+            dst: &mut dst,
+            ctx: &mut ctx,
+            remaining_budget,
             overflow: false,
         })
         .map_err(|e| e.0)

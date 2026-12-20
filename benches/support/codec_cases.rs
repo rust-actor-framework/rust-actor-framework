@@ -2,7 +2,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use raf::codec::wire_buf::{get_u8, get_u32_le, take_slice};
 use raf::prelude::*;
 use wincode::{SchemaRead, SchemaWrite};
@@ -11,6 +11,7 @@ macro_rules! owned_view {
     () => {
         type View<'de> = Self;
 
+        #[inline]
         fn from_view(value: Self, _: &DecodeCtx<'_>) -> Self {
             value
         }
@@ -30,10 +31,12 @@ impl WincodePayload for Tick {
     owned_view!();
     const DEPTH: u8 = 1;
 
+    #[inline]
     fn check_encode(&self, _: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
         Ok(())
     }
 
+    #[inline]
     fn check_decode(_: &[u8], _: &mut DecodeCtx<'_>) -> Result<(), ActorError> {
         // No variable-length fields. The exact decoder checks the fixed body.
         Ok(())
@@ -94,6 +97,7 @@ impl WincodePayload for Book {
     owned_view!();
     const DEPTH: u8 = 3; // Book / Header / Side or Book / Vec / Level
 
+    #[inline]
     fn check_encode(&self, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
         if let Some(tag) = &self.description {
             ctx.consume_collection_elements(tag.len())?;
@@ -101,6 +105,7 @@ impl WincodePayload for Book {
         ctx.consume_collection_elements(self.levels.len())
     }
 
+    #[inline]
     fn check_decode(mut src: &[u8], ctx: &mut DecodeCtx<'_>) -> Result<(), ActorError> {
         take_slice(&mut src, 4 + 8 + 8)?;
         match get_u32_le(&mut src)? {
@@ -130,14 +135,22 @@ macro_rules! bulk {
         impl WincodePayload for $name {
             $view!();
             const DEPTH: u8 = 2;
+            const MAY_HAVE_BULK_ALIGN: bool = cfg!(target_endian = "little");
 
+            #[inline]
             fn check_encode(&self, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
                 ctx.consume_collection_elements(self.data.len())
             }
 
+            #[inline]
             fn check_decode(mut src: &[u8], ctx: &mut DecodeCtx<'_>) -> Result<(), ActorError> {
                 take_slice(&mut src, 8)?;
                 WincodeCodec::check_collection(&mut src, $width, ctx)
+            }
+
+            #[inline]
+            fn bulk_align_hint(&self) -> Option<(usize, u8)> {
+                WincodeCodec::bulk_align_hint(16, self.data.as_ref())
             }
         }
     };
@@ -163,32 +176,78 @@ pub struct Numbers12B {
 impl WincodePayload for Numbers12B {
     owned_view!();
     const DEPTH: u8 = 2;
+    const MAY_HAVE_BULK_ALIGN: bool = cfg!(target_endian = "little");
 
+    #[inline]
     fn check_encode(&self, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
         ctx.consume_collection_elements(self.data.len())
     }
 
+    #[inline]
     fn check_decode(mut src: &[u8], ctx: &mut DecodeCtx<'_>) -> Result<(), ActorError> {
         take_slice(&mut src, 12)?;
         WincodeCodec::check_collection(&mut src, 4, ctx)
     }
+
+    #[inline]
+    fn bulk_align_hint(&self) -> Option<(usize, u8)> {
+        WincodeCodec::bulk_align_hint(20, &self.data)
+    }
 }
 
-// Same wire layout as SharedBlob. Borrow the slice during decoding so RAF can
-// share its backing frame when the retained slack is small enough.
-macro_rules! borrowed_view {
-    () => {
-        type View<'de> = (u64, &'de [u8]);
+// Same wire layout as SharedBlob. Opts into both RAF's zero-copy receive view
+// (`DecodeCtx::slice_or_copy`) and segmented trailing `Bytes` send
+// (`WincodeCodec::encode_detached_tail`) when the payload is >= 16 KiB.
+#[derive(Clone, Debug, PartialEq, WireCodec, SchemaRead, SchemaWrite)]
+pub struct BorrowedBlob {
+    pub tag: u64,
+    pub data: Bytes,
+}
 
-        fn from_view((tag, bytes): Self::View<'_>, ctx: &DecodeCtx<'_>) -> Self {
-            Self {
-                tag,
-                data: ctx.slice_or_copy(bytes),
-            }
+impl WincodePayload for BorrowedBlob {
+    type View<'de> = (u64, &'de [u8]);
+    const DEPTH: u8 = 2;
+    const MAY_DETACH_TAIL: bool = true;
+    const MAY_HAVE_BULK_ALIGN: bool = cfg!(target_endian = "little");
+
+    #[inline]
+    fn from_view((tag, bytes): Self::View<'_>, ctx: &DecodeCtx<'_>) -> Self {
+        Self {
+            tag,
+            data: ctx.slice_or_copy(bytes),
         }
-    };
+    }
+
+    #[inline]
+    fn check_encode(&self, ctx: &mut EncodeCtx<'_>) -> Result<(), ActorError> {
+        ctx.consume_collection_elements(self.data.len())
+    }
+
+    #[inline]
+    fn check_decode(mut src: &[u8], ctx: &mut DecodeCtx<'_>) -> Result<(), ActorError> {
+        take_slice(&mut src, 8)?;
+        WincodeCodec::check_collection(&mut src, 1, ctx)
+    }
+
+    #[inline]
+    fn detached_tail_len(&self) -> usize {
+        WincodeCodec::detached_tail_len(&self.data)
+    }
+
+    #[inline]
+    fn bulk_align_hint(&self) -> Option<(usize, u8)> {
+        WincodeCodec::bulk_align_hint(16, self.data.as_ref())
+    }
+
+    #[inline]
+    fn encode_detached_prefix(
+        &self,
+        dst: &mut BytesMut,
+        ctx: &mut EncodeCtx<'_>,
+    ) -> Result<bool, ActorError> {
+        WincodeCodec::encode_detached_tail(&self.tag, &self.data, dst, ctx)
+    }
 }
-bulk!(BorrowedBlob, Bytes, 1, borrowed_view);
 
 // Keep request IDs, types, replies and handler bodies identical across peers.
 macro_rules! echo_protocols {

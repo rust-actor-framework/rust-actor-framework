@@ -117,6 +117,48 @@ pub fn put_fixed<const N: usize>(dst: &mut BytesMut, bytes: &[u8; N]) {
     }
 }
 
+/// Serializes a `wincode` value of exact serialized length `exact_len` directly
+/// into `dst`'s uninitialized spare tail, activating `wincode`'s native
+/// `as_trusted_for` -> `SliceMutUnchecked` zero-bounds-check fast path.
+///
+/// Panic- and error-safe: `dst.len()` is advanced only if `serialize_into`
+/// returns `Ok(())` and consumes all `exact_len` bytes. Partial writes on error
+/// or unwind leave `dst.len()` untouched and never expose uninitialized bytes.
+///
+/// Returns `Ok(true)` when all `exact_len` bytes were written and committed, or
+/// `Ok(false)` if `serialize_into` returned `Ok(())` without filling the full
+/// `exact_len` window (leaving `dst.len()` unchanged).
+#[inline]
+pub(crate) fn write_wincode_exact<T>(
+    dst: &mut BytesMut,
+    exact_len: usize,
+    value: &T,
+) -> Result<bool, wincode::WriteError>
+where
+    T: wincode::SchemaWrite<wincode::config::DefaultConfig, Src = T> + ?Sized,
+{
+    if exact_len > 0 {
+        dst.reserve(exact_len);
+    }
+    let old_len = dst.len();
+    let mut window = &mut dst.spare_capacity_mut()[..exact_len];
+    wincode::serialize_into(&mut window, value)?;
+    if !window.is_empty() {
+        return Ok(false);
+    }
+    // SAFETY:
+    // 1. `dst.reserve(exact_len)` guarantees `spare_capacity_mut().len() >= exact_len`.
+    // 2. `wincode::SchemaWrite` is an `unsafe trait` whose contract guarantees
+    //    every byte consumed from `window` by `serialize_into` is initialized.
+    // 3. `window.is_empty()` verifies all `exact_len` bytes in
+    //    `[old_len..old_len + exact_len]` were written and initialized.
+    // 4. `window` is no longer live when `dst.set_len` runs.
+    unsafe {
+        dst.set_len(old_len + exact_len);
+    }
+    Ok(true)
+}
+
 /// Appends an arbitrary byte slice directly into `dst`'s uninitialized tail
 /// with a single `reserve(bytes.len())`.
 #[inline]
@@ -1617,5 +1659,87 @@ mod tests {
         }));
         assert!(panic_res.is_err());
         assert_eq!(buf.len(), len_before);
+    }
+
+    /// Miri-verified test for `write_wincode_exact` covering normal exact writes,
+    /// zero-length values, overrun errors, short writes, and unwind rollback.
+    #[test]
+    fn wire_buf_write_wincode_exact_normal_error_short_and_panic_miri_check() {
+        use wincode::{
+            SchemaWrite, WriteResult,
+            config::{ConfigCore, DefaultConfig},
+            io::Writer,
+        };
+
+        struct FaultySchema {
+            mode: u8,
+        }
+
+        // SAFETY: Test-only schema writing valid initialized slices and exercising
+        // exact, short, overrun, and panic paths without leaving uninit gaps.
+        unsafe impl<C: ConfigCore> SchemaWrite<C> for FaultySchema {
+            type Src = Self;
+
+            fn size_of(_src: &Self::Src) -> WriteResult<usize> {
+                Ok(4)
+            }
+
+            fn write(mut writer: impl Writer, src: &Self::Src) -> WriteResult<()> {
+                match src.mode {
+                    0 => writer.write(b"abcd").map_err(Into::into),
+                    1 => writer.write(b"ab").map_err(Into::into),
+                    2 => {
+                        writer.write(b"ab")?;
+                        writer.write(b"cde").map_err(Into::into)
+                    }
+                    _ => {
+                        writer.write(b"ab")?;
+                        panic!("simulated schema unwind");
+                    }
+                }
+            }
+        }
+
+        let mut dst = BytesMut::from(&b"prefix"[..]);
+
+        // Zero-length value leaves prefix intact.
+        assert!(write_wincode_exact(&mut dst, 0, &()).unwrap());
+        assert_eq!(&dst[..], b"prefix");
+
+        // Exact multi-field primitive vector write activates trusted window.
+        let vals = vec![1u32, 2, 0xDEAD_BEEF, u32::MAX];
+        let vals_len = usize::try_from(wincode::serialized_size(&vals).unwrap()).unwrap();
+        assert!(write_wincode_exact(&mut dst, vals_len, &vals).unwrap());
+        assert_eq!(&dst[..6], b"prefix");
+        assert_eq!(&dst[6..], wincode::serialize(&vals).unwrap());
+
+        // Exact custom schema write commits cleanly.
+        let base_len = dst.len();
+        assert!(write_wincode_exact(&mut dst, 4, &FaultySchema { mode: 0 }).unwrap());
+        assert_eq!(&dst[base_len..], b"abcd");
+
+        // Short write returns Ok(false) without advancing dst.len().
+        let before_short = dst.len();
+        assert!(!write_wincode_exact(&mut dst, 4, &FaultySchema { mode: 1 }).unwrap());
+        assert_eq!(dst.len(), before_short);
+
+        // Overrun write returns WriteSizeLimit without advancing dst.len().
+        let err = write_wincode_exact(&mut dst, 4, &FaultySchema { mode: 2 }).unwrap_err();
+        assert!(matches!(
+            err,
+            wincode::WriteError::Io(wincode::io::WriteError::WriteSizeLimit(3))
+        ));
+        assert_eq!(dst.len(), before_short);
+
+        // Panic mid-write unwinds cleanly without advancing dst.len().
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = write_wincode_exact(&mut dst, 4, &FaultySchema { mode: 3 });
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(dst.len(), before_short);
+
+        // Double-check the schema still satisfies DefaultConfig directly.
+        let _ = <FaultySchema as SchemaWrite<DefaultConfig>>::size_of(&FaultySchema { mode: 0 })
+            .unwrap();
     }
 }

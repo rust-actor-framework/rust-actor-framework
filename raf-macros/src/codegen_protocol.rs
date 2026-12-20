@@ -123,6 +123,12 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                         fields: OneWayFields::Unit
                     }
             ) {
+                payload_plan_arms.push(quote! {
+                    Self::#var_ident => #raf::internal::WireEncodePlan {
+                        contiguous_hint: ::core::option::Option::Some(0usize),
+                        align_target: ::core::option::Option::None,
+                    }
+                });
                 payload_encode_arms.push(quote! {
                     Self::#var_ident => ::core::result::Result::Ok(#vid_expr)
                 });
@@ -130,6 +136,9 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                     #vid_const_ident if src.is_empty() => ::core::result::Result::Ok(Self::#var_ident)
                 });
             } else {
+                payload_plan_arms.push(quote! {
+                    Self::#var_ident(value) => #raf::WincodeCodec::encode_plan(value)
+                });
                 payload_encode_arms.push(quote! {
                     Self::#var_ident(value) => {
                         #raf::WincodeCodec::encode(value, dst, ctx)?;
@@ -344,6 +353,18 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                 } else {
                                     let __req = <#req_ty as #raf::WireDecode>::wire_decode(src, ctx)?;
                                     ::core::result::Result::Ok(Self::#var_ident(__req))
+                                }
+                            }
+                        });
+                    } else if is_wincode {
+                        remote_reply_plan_arms.push(quote! {
+                            #vid_const_ident => {
+                                if let ::core::option::Option::Some(typed) =
+                                    reply.downcast_ref::<#reply_ty>()
+                                {
+                                    #raf::WincodeCodec::encode_plan(typed)
+                                } else {
+                                    #raf::internal::WireEncodePlan::default()
                                 }
                             }
                         });
@@ -1021,7 +1042,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
         TokenStream::new()
     };
 
-    let remote_protocol_plan_methods = if derive_remote && is_raf_binary {
+    let remote_protocol_plan_methods = if derive_remote && (is_raf_binary || is_wincode) {
         let encode_plan_body = if payload_plan_arms.is_empty() {
             quote! { match *msg {} }
         } else {

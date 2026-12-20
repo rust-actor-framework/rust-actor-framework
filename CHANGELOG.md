@@ -9,6 +9,13 @@ The initial public GitHub and crates.io release is `0.3.0`.
 
 ## [Unreleased]
 
+### Changed
+- Optimized the native `wincode` (`CodecId::WINCODE = 2`) and Serde bridge (`CodecId::WINCODE_SERDE = 3`) adapters with zero wire-format changes and no relaxation of frame or collection safety limits:
+  - Replaced `WincodeCodec::encode`'s per-field `BytesMut::extend_from_slice` wrapper with `wire_buf::write_wincode_exact` writing directly into `BytesMut` spare capacity via wincode's trusted slice writer (keeping `native_wincode` `#![forbid(unsafe_code)]`, cutting nested `book` encode latency by ~67% and `tick` encode latency by ~14%).
+  - Generated exact `encode_plan` / `reply_plan_for_variant` hints for `codec = "wincode"` protocols with optional `>= 8 KiB` 32-byte relative alignment (`WincodePayload::MAY_HAVE_BULK_ALIGN` / `WincodeCodec::bulk_align_hint`), eliminating 2 heap allocations per RPC across small and medium frames and closing the 1 MiB `words` TCP framing gap.
+  - Added opt-in zero-copy trailing `Bytes >= 16 KiB` segmented unicast framing (`WincodePayload::MAY_DETACH_TAIL`, `detached_tail_len`, `encode_detached_prefix`, and `WincodeCodec::encode_detached_tail`), enabled out of the box for top-level `Bytes` and matching `raf_binary` TCP/mTLS throughput on `borrowed` 1 MB payloads.
+  - Optimized `SerdeWincodeCodec` in 100% safe Rust by caching remaining frame byte budget, adding adaptive ZST-safe first-element sequence/map pre-reservation, and routing scalar/slice reads and writes directly through `wire_buf`, cutting 1 MiB bulk microbenchmark latency by ~41% and eliminating ~26–41 reallocations per 1 MiB RPC.
+
 ## [0.3.1] - 2026-12-19
 
 ### Changed

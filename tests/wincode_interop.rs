@@ -279,3 +279,83 @@ fn schema_depth_counts_against_the_enclosing_frame() {
     assert_eq!(decode(29, &body, &mut dec).unwrap(), Book::sample());
     sys.shutdown_blocking().unwrap();
 }
+
+#[test]
+fn wincode_protocol_emits_exact_encode_and_reply_plans_and_segmented_tail() {
+    let tick = Tick {
+        id: 1,
+        timestamp: 2,
+        price: 3.5,
+        volume: 4,
+        flags: 5,
+    };
+    let tick_msg = Candidate::Tick(tick.clone());
+    let tick_plan = Candidate::encode_plan(&tick_msg);
+    assert_eq!(tick_plan.contiguous_hint, Some(32));
+    assert_eq!(tick_plan.align_target, None);
+    let tick_reply_plan = Candidate::reply_plan_for_variant(tick_msg.variant_id(), &tick);
+    assert_eq!(tick_reply_plan, tick_plan);
+
+    let nums_4k = Numbers {
+        tag: 7,
+        data: (0..1024).collect(),
+    };
+    let nums_plan = Candidate::encode_plan(&Candidate::Numbers(nums_4k));
+    assert_eq!(nums_plan.contiguous_hint, Some(8 + 8 + 4096));
+    assert_eq!(nums_plan.align_target, None);
+
+    let words_1m = Words {
+        tag: 8,
+        data: (0..131072).collect(),
+    };
+    let expected_mod = (words_1m.data.as_ptr().addr() & 31) as u8;
+    let words_plan = Candidate::encode_plan(&Candidate::Words(words_1m));
+    assert_eq!(words_plan.contiguous_hint, Some(8 + 8 + 1_048_576));
+    if cfg!(target_endian = "little") {
+        assert_eq!(words_plan.align_target, Some((16, expected_mod)));
+    }
+
+    // BorrowedBlob >= 16 KiB plans only the 16-byte contiguous prefix (tag + u64 len)
+    // and detaches the Bytes tail without copying on both request and reply paths.
+    let large_borrowed = BorrowedBlob {
+        tag: 99,
+        data: Bytes::from(vec![0x5A; 64 * 1024]),
+    };
+    let borrowed_msg = Candidate::BorrowedBlob(large_borrowed.clone());
+    let borrowed_plan = Candidate::encode_plan(&borrowed_msg);
+    assert_eq!(borrowed_plan.contiguous_hint, Some(16));
+    assert_eq!(borrowed_plan.align_target, None);
+    let borrowed_reply_plan =
+        Candidate::reply_plan_for_variant(borrowed_msg.variant_id(), &large_borrowed);
+    assert_eq!(borrowed_reply_plan, borrowed_plan);
+
+    // Below 16 KiB: BorrowedBlob falls back to contiguous planning and encoding.
+    let small_borrowed = BorrowedBlob {
+        tag: 99,
+        data: Bytes::from(vec![0x5A; 4096]),
+    };
+    let small_plan = Candidate::encode_plan(&Candidate::BorrowedBlob(small_borrowed.clone()));
+    assert_eq!(small_plan.contiguous_hint, Some(16 + 4096));
+    assert_eq!(small_plan.align_target, None);
+
+    // Verify full TCP & mTLS round-trip with small (non-detached), mid (8-16 KiB aligned),
+    // and large (>= 16 KiB detached) BorrowedBlob payloads.
+    let pair = Pair::open(false);
+    pair.client.block_on(async {
+        let client = pair.client.async_client();
+        let timeout = Duration::from_secs(5);
+        for len in [0usize, 128, 12 * 1024, 16 * 1024, 64 * 1024] {
+            let msg = BorrowedBlob {
+                tag: len as u64,
+                data: Bytes::from(vec![(len & 0xFF) as u8; len]),
+            };
+            let reply = client
+                .mail(msg.clone())
+                .request(&pair.candidate, timeout)
+                .await
+                .unwrap();
+            assert_eq!(reply, msg);
+        }
+    });
+    pair.close();
+}

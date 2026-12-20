@@ -34,15 +34,15 @@ Both protocols have the same variant IDs, handler bodies and typed replies. The 
 | `numbers_bare` | Bare `Vec<u32>` of 1,024 values with no struct prefix (`raf_binary` offset 4, `wincode` offset 8; neither is 16-byte aligned) |
 | `words` | Tag and 131,072 `u64` values (1 MiB of data) |
 | `blob` | Tag and a 1,000,000-element `Vec<u8>` |
-| `shared` | Tag and 1,000,000 bytes using the native schema's owned `Bytes` field |
-| `borrowed` | Same bytes, with a wincode borrowed view and RAF's frame sharing policy |
+| `shared` | Tag and 1,000,000 bytes using the minimal default `WincodePayload` (owned `Bytes` decode and contiguous send) vs `raf_binary` |
+| `borrowed` | Same bytes, with `WincodePayload` opting into both a borrowed receive view (`DecodeCtx::slice_or_copy`) and segmented trailing send (`WincodeCodec::encode_detached_tail`) |
 
 - The encode loop reuses a preallocated `BytesMut`. The decode loop supplies a reference-counted frame and drops each decoded result. Both construct a new RAF context per operation. Body sizes exclude RAF headers.
 - The network runs use two actor systems with two Tokio workers each in one process, connected over real loopback TCP or mutually authenticated TLS. Both protocols use the same connection. Setup, certificate generation, handshake and warmup occur outside timed loops. By default one request is outstanding at a time, and each reply becomes the next request to avoid an extra client-side copy. Pass `--inflight N` (for example `-- --inflight 16`) to measure concurrent in-flight requests across `N` tasks and reduce single-in-flight scheduler ping-pong variance.
 - Six trials alternate which codec runs first. Network p50 and p99 are nearest-rank quantiles for each trial. The summary uses medians of trial results. Sequential runs (`--inflight 1`) measure uncontended round trips rather than saturation throughput.
 - `codec_allocations` enables separate process-wide allocation plus reallocation counting for two trials. Network counts include runtime activity and may vary. Keep the instrumented run separate from latency measurements.
 - `--test` is a smoke check with three iterations per trial. Its timings are unsuitable for comparison.
-- Only the network cases exercise proxy pre-sizing, `>= 8 KiB` relative bulk alignment (`words` and copied `8–16 KiB` slices), and segmented transmission of trailing `Bytes` in `shared` and `borrowed`. Heap counts cover both nodes and may depend on frame shape and transport. The 4 KiB numeric cases remain below the proxy's 8 KiB alignment threshold.
+- Only the network cases exercise proxy pre-sizing, `>= 8 KiB` relative bulk alignment (`words`, `blob`, and copied `8–16 KiB` slices for both `raf_binary` and `wincode`), and segmented transmission of trailing `Bytes` (`shared` and `borrowed` for `raf_binary`; `borrowed` and top-level `Bytes` for `wincode`). Heap counts cover both nodes and may depend on frame shape and transport. The 4 KiB numeric cases remain below the proxy's 8 KiB alignment threshold.
 
 ## Boundaries
 
