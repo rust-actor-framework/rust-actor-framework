@@ -363,6 +363,12 @@ impl<T: Eq> Eq for Shared<T> {}
 pub trait Protocol: Send + Sync + Sized + 'static {
     /// Explicit wire name used to derive [`Protocol::PROTOCOL_ID`].
     const WIRE_NAME: &'static str;
+    /// Optional inner protocol wire name for generic wrapper protocols (such as
+    /// [`crate::BroadcastMessage<P>`]), allowing rolling-upgrade versions of the
+    /// same inner protocol to coexist while still catching `ProtocolId` collisions
+    /// across unrelated inner protocols.
+    #[doc(hidden)]
+    const INNER_WIRE_NAME: Option<&'static str> = None;
     /// Compile-time deterministic 64-bit protocol identifier.
     const PROTOCOL_ID: ProtocolId;
     /// Explicit schema version checked during remote lookup/spawn.

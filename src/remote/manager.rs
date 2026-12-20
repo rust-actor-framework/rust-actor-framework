@@ -2258,23 +2258,28 @@ impl RemoteManager {
                     ok
                 });
                 let effective_source_node = match f.source_node {
-                    None => peer,
+                    None => Some(peer),
                     Some(sn)
                         if sn == NodeId::INVALID
                             || sn == sys.node_id()
                             || (validated_broadcaster.is_none() && sn != peer) =>
                     {
+                        // Never synthesize a bogus `(peer, foreign_actor_id)` address
+                        // when `source_node` fails validation (including Node A -> remote
+                        // BroadcastActor on Node B -> subscriber on Node A); clear sender
+                        // to `None` while preserving `validated_broadcaster` (`G5`).
                         log::warn!(
-                            "clamped forged inbound OneWay source_node {sn} from peer {peer} to {peer}"
+                            "clamped inbound OneWay source_node {sn} from peer {peer}; clearing sender"
                         );
-                        peer
+                        None
                     }
-                    Some(sn) => sn,
+                    Some(sn) => Some(sn),
                 };
-                let sender = f
-                    .source_actor
-                    .filter(|aid| *aid != ActorId::INVALID && !aid.is_reserved_system())
-                    .map(|aid| ActorAddr::new(effective_source_node, aid));
+                let sender = effective_source_node.and_then(|node| {
+                    f.source_actor
+                        .filter(|aid| *aid != ActorId::INVALID && !aid.is_reserved_system())
+                        .map(|aid| ActorAddr::new(node, aid))
+                });
                 if let Err(err) = target.dispatch_one_way(
                     sys,
                     conn_opt.map(Arc::as_ref),

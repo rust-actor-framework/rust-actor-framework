@@ -492,7 +492,7 @@ async fn broadcast_publish_helper_unsubscribe_and_debug_api() {
     wait_until(|| ticks.lock().unwrap().len() == 1).await;
 
     client
-        .mail(BroadcastMessage::Unsubscribe(subscriber.clone()))
+        .mail(BroadcastMessage::unsubscribe(&subscriber))
         .send(&group)
         .unwrap();
     let publish = BroadcastMessage::publish_msg(BroadcastTick(12));

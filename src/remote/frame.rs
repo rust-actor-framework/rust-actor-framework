@@ -144,10 +144,6 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
-    /// Byte offset of the 1-byte `flags` field inside the 8-byte wire header
-    /// (`[mv[0], mv[1], kind, flags, payload_len[0..4]]`, `G17-BUG-01`).
-    pub(crate) const FLAGS_OFFSET: usize = 3;
-
     /// Creates a v1 [`FrameHeader`] with the given kind, flags, and payload length.
     #[inline]
     pub const fn new(kind: FrameKind, flags: u8, payload_len: u32) -> Self {
@@ -689,6 +685,85 @@ impl WireFrame {
         });
         if let Some(bc) = broadcaster {
             bc.wire_encode(&mut dst, ctx)?;
+        }
+        Ok(dst.freeze())
+    }
+
+    /// Encodes `[31 B outer Routed header][inner OneWay metadata header]` into a
+    /// single exact-sized `Bytes` buffer (and optionally appends `inline_payload`
+    /// for `< 1 KiB` frames), eliminating intermediate buffer allocations and
+    /// copies on multi-hop routed broadcast fan-out (`GP3`, `G4`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_routed_one_way_preencoded(
+        ctx: &mut EncodeCtx<'_>,
+        origin_node: NodeId,
+        final_node: NodeId,
+        hop_ttl: u8,
+        source_actor: Option<ActorId>,
+        source_node: Option<NodeId>,
+        dest_actor: ActorId,
+        export_gen: ExportGeneration,
+        protocol_id: ProtocolId,
+        protocol_version: ProtocolVersion,
+        codec_id: CodecId,
+        priority: Priority,
+        broadcaster: Option<ActorAddr>,
+        variant_id: VariantId,
+        payload_len: usize,
+        inline_payload: Option<&[u8]>,
+    ) -> Result<Bytes, ActorError> {
+        let mut flags = 0u8;
+        if priority.is_high() {
+            flags |= frame_flags::URGENT;
+        }
+        if broadcaster.is_some() {
+            flags |= frame_flags::MULTICAST;
+        }
+        let eff_source_node = if source_actor.is_some() {
+            flags |= frame_flags::HAS_SENDER;
+            if source_node.is_some() {
+                flags |= frame_flags::HAS_SOURCE_NODE;
+            }
+            source_node
+        } else {
+            None
+        };
+        let fixed_hdr_len = if eff_source_node.is_some() { 46 } else { 38 };
+        let bc_len = if broadcaster.is_some() { 16 } else { 0 };
+        let meta_len: usize = fixed_hdr_len + bc_len;
+        let inner_body_len = meta_len
+            .checked_add(payload_len)
+            .ok_or_else(|| ActorError::new(ErrorCode::FrameTooLarge))?;
+        let outer_hdr = Self::encode_routed_outer_header(
+            origin_node,
+            final_node,
+            hop_ttl,
+            FrameKind::OneWay,
+            flags,
+            inner_body_len,
+            ctx.max_frame_bytes(),
+        )?;
+        let inline_len = inline_payload.map_or(0, <[u8]>::len);
+        let mut dst =
+            BytesMut::with_capacity(Self::ROUTED_OUTER_HEADER_LEN + meta_len + inline_len);
+        dst.extend_from_slice(&outer_hdr);
+        wire_buf::write_fixed_with(&mut dst, fixed_hdr_len, |w| {
+            w.put_u64_le(source_actor.map_or(0, ActorId::as_u64));
+            if let Some(sn) = eff_source_node {
+                w.put_u64_le(sn.as_u64());
+            }
+            w.put_u64_le(dest_actor.as_u64());
+            w.put_u32_le(export_gen.as_u32());
+            w.put_u64_le(protocol_id.as_u64());
+            w.put_u32_le(protocol_version.as_u32());
+            w.put_u16_le(codec_id.as_u16());
+            w.put_u32_le(variant_id.as_u32());
+        });
+        if let Some(bc) = broadcaster {
+            bc.wire_encode(&mut dst, ctx)?;
+        }
+        if let Some(body) = inline_payload {
+            dst.extend_from_slice(body);
         }
         Ok(dst.freeze())
     }

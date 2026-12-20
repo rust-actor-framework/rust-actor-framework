@@ -45,7 +45,7 @@ Subscription setup attaches lightweight termination callbacks to local actor con
 
 ```text
 Subscribe(member)
-Unsubscribe(member)
+Unsubscribe(addr)
 Publish(payload)
 ```
 

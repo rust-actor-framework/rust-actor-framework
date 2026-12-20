@@ -177,6 +177,17 @@ impl<P: Protocol> ActorRef<P> {
         }
     }
 
+    /// Returns `true` if this handle's target actor or remote proxy has already
+    /// closed (including local actors currently executing `on_exit`).
+    #[inline]
+    pub(crate) fn is_closed(&self) -> bool {
+        match &self.repr {
+            ActorRefRepr::Local(local) => local.is_closed(),
+            #[cfg(feature = "remote")]
+            ActorRefRepr::Remote(remote) => remote.is_closed(),
+        }
+    }
+
     /// Creates a non-owning [`WeakActorRef<P>`] pointing to the same actor.
     #[inline]
     pub fn downgrade(&self) -> WeakActorRef<P> {

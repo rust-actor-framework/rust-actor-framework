@@ -251,6 +251,7 @@ impl WincodeCodec {
             contiguous_hint: Some(contiguous_hint),
             align_target,
             exact_wincode_size: Some(total),
+            detached_tail_len: detached,
         }
     }
 

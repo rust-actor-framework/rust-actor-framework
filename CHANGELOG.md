@@ -24,6 +24,11 @@ The initial public GitHub and crates.io release is `0.3.0`.
   - Added a 16-shard cache-padded `hot_targets` dispatch mirror, leaf-locked `WatcherIndex` with `O(K_peer)` `by_peer` disconnect cleanup, and `O(K_ep)` `actors_by_endpoint` indexing in `ExportTable`.
   - Indexed active requesting endpoints lazily in `EndpointDirectory::active_requesters` so peer disconnects and shutdowns sweep `O(K_active_requesters)` instead of scanning all 64 shards across passive actors.
   - Shared a single `Arc<str>` across `NameTable` keys and per-actor alias indices, and eliminated temporary `String` allocations and response buffer over/under-allocation in `RegistryServ`.
+- **Breaking API and wire change (`BroadcastMessage::Unsubscribe`).** Changed `BroadcastMessage::Unsubscribe` from `Unsubscribe(ActorRef<P>)` to `Unsubscribe(ActorAddr)` (with helper `BroadcastMessage::unsubscribe(&member)`), encoding exact 16-byte `ActorAddr` values on the wire (variant 1) so remote unsubscriptions work after `unpublish()` and never allocate proxies, exchange `ProxyWatch`/`ProxyUnwatch`, or trigger third-node lazy dials on decode. Upgrade peers using remote `BroadcastActor` unsubscription together.
+- Optimized local and remote multicast / broadcast fan-out with zero new `unsafe` code:
+  - Replaced per-member `Arc<AtomicBool>` flags in `Multicaster<P>` with a single lazily allocated shared `Arc<AtomicIsize>` dead counter, eliminating N heap allocations and fan-out pointer chasing, making `len()` / `is_empty()` strictly `O(1)`, moving the original `Arc<P>` directly into the final local subscriber without an extra `Arc::clone`, and adding `Multicaster::{prune, push_msg_from_blocking, push_urgent, push_msg_urgent, push_urgent_from, push_msg_urgent_from, push_urgent_from_blocking}` plus hysteresis capacity shrinking.
+  - Implemented `remote_wire_encode_plan` / `encode_plan` for `BroadcastMessage<P>` and carried `WireEncodePlan::detached_tail_len` (`full_contiguous_hint()`) into `encode_broadcast_body` to avoid 4-byte-to-1 MiB reallocations on large `raf_binary` `Bytes` broadcasts.
+  - Sized `< 1 KiB` pre-encoded remote broadcast frames to their exact wire header length (eliminating per-subscriber `Box<Shared>` allocations on `BytesMut::freeze()`), added single-allocation `WireFrame::encode_routed_one_way_preencoded` for multi-hop `Routed` broadcasts, and fast-failed missing routes without copying large payloads.
 
 ### Fixed
 - Tightened the fixed-layout `HashMap` / `BTreeMap` fast-path condition to require both key and value wire widths to be non-zero (`kf > 0 && vf > 0`), ensuring mixed non-zero/ZST maps always enforce RAF's cumulative zero-byte work budget.
@@ -33,6 +38,12 @@ The initial public GitHub and crates.io release is `0.3.0`.
   - Sealed `NameTable`, `ExportTable`, and `FactoryRegistry` on `clear_all()`, re-checked `is_shutting_down()` inside `ExportTable` write locks, and rejected foreign-system handles in `ActorSystem::register` after protocol registration.
   - Verified `(ProtocolId, ProtocolVersion, CodecId)` in `ProxyRegistry::{find, get_or_create_ready_proxy, get_or_create_routed_proxy, get_or_create_connecting_proxy}` to reject same-`WIRE_NAME` version or codec mismatches.
   - Deferred `NameTable` termination-hook installation, hook detachment, and strong `ActorRef` drops strictly outside `ExportTable::state` write locks.
+- Fixed five additional multicast / broadcast group edge cases with deterministic regression coverage:
+  - `Multicaster::subscribe` now rejects actors already closed or executing `on_exit` (`CLOSED_BIT` set) without leaking termination hooks or inflating live counts.
+  - `BroadcastActor<P>` now preserves `ctx.current_priority()` (`.urgent()` / `Priority::High`) when fanning out `BroadcastMessage::Publish` to both local and remote subscribers.
+  - Replaced `std::any::type_name` discrimination in `ActorSystem::register_protocol` with `Protocol::INNER_WIRE_NAME` (`BroadcastMessage<P>` forwards `Some(P::WIRE_NAME)`), allowing rolling-upgrade versions of the same inner protocol to coexist in one `ActorSystem` while still catching inner `ProtocolId` collisions.
+  - Preserved exact `RemoteEncodeError::Codec` in `ProxyControlBlock::send_preencoded_one_way` so multi-hop `Routed` `FrameTooLarge` reports under `BroadcastReport::encode_failed` without misreporting `mailbox_full` or evicting healthy subscribers, and added missing `!replacement.is_writes_retired()` validation on routed retirement retries.
+  - Cleared `sender` to `None` when inbound `OneWay` `source_node` clamping rejects `NodeId::INVALID`, `sys.node_id()` (e.g. Node A -> remote `BroadcastActor` on Node B -> subscriber on Node A), or unvalidated third-node relays, avoiding fabricated `(peer, foreign_actor_id)` sender addresses.
 
 ## [0.3.1] - 2026-12-19
 

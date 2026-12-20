@@ -1868,6 +1868,11 @@ impl<P: Protocol> LocalStrongRef<P> {
     }
 
     #[inline]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.header().is_closed()
+    }
+
+    #[inline]
     pub(crate) fn downgrade(&self) -> LocalWeakRef<P> {
         self.header().hot.0.refcount.inc_weak();
         LocalWeakRef {

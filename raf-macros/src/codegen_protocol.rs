@@ -673,6 +673,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                         ::core::option::Option::Some(__hint),
                                         __align,
                                     )
+                                    .with_detached_tail(__detached)
                                 }
                             });
                             payload_encode_arms.push(quote! {
@@ -860,6 +861,7 @@ pub(crate) fn generate_protocol_impls(spec: &ProtocolSpec) -> TokenStream {
                                         ::core::option::Option::Some(__hint),
                                         __align,
                                     )
+                                    .with_detached_tail(__detached)
                                 }
                             });
                             payload_encode_arms.push(quote! {

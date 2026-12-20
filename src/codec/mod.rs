@@ -58,6 +58,11 @@ pub struct WireEncodePlan {
     /// `EncodeCtx` so `WincodeCodec::encode` avoids a second O(N) walk on
     /// variable-width collections (such as `Vec<String>`).
     pub exact_wincode_size: Option<usize>,
+    /// Length in bytes of an eligible trailing `>= 16 KiB` `Bytes` tail that was
+    /// subtracted from `contiguous_hint` for segmented unicast framing. Non-segmented
+    /// encoders (such as single-encode remote broadcast body caching) add this back
+    /// via [`Self::full_contiguous_hint`] so they allocate once without reallocating (`GP2`).
+    pub detached_tail_len: usize,
 }
 
 impl WireEncodePlan {
@@ -67,6 +72,24 @@ impl WireEncodePlan {
             contiguous_hint,
             align_target,
             exact_wincode_size: None,
+            detached_tail_len: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn with_detached_tail(mut self, detached_tail_len: usize) -> Self {
+        self.detached_tail_len = detached_tail_len;
+        self
+    }
+
+    /// Returns the total contiguous body byte hint when tail detachment is
+    /// disabled (e.g. `encode_broadcast_body`).
+    #[inline]
+    pub const fn full_contiguous_hint(&self) -> Option<usize> {
+        match (self.exact_wincode_size, self.contiguous_hint) {
+            (Some(exact), _) => Some(exact),
+            (None, Some(hint)) => Some(hint.saturating_add(self.detached_tail_len)),
+            (None, None) => None,
         }
     }
 }

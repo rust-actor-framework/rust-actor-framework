@@ -851,14 +851,12 @@ impl ActorSystem {
         }
         let id = P::PROTOCOL_ID;
         let name = P::WIRE_NAME;
-        // Generic `BroadcastMessage<P>` shares the static `WIRE_NAME` across all `P`;
-        // include `type_name::<P>()` as a collision discriminator so colliding inner
-        // protocol IDs cannot alias silently.
-        let extra = if name == "raf.multicast.broadcast" {
-            Some(std::any::type_name::<P>())
-        } else {
-            None
-        };
+        // Generic wrapper protocols such as `BroadcastMessage<P>` share a static
+        // outer `WIRE_NAME` across all `P`; discriminate by `P::INNER_WIRE_NAME`
+        // (`P_inner::WIRE_NAME`) so rolling-upgrade versions of the same inner
+        // protocol coexist cleanly while colliding distinct inner protocols are
+        // rejected (`G3`).
+        let extra = P::INNER_WIRE_NAME;
         let same_entry = |existing: (&'static str, Option<&'static str>)| {
             ((existing.0.as_ptr() == name.as_ptr() && existing.0.len() == name.len())
                 || existing.0 == name)
@@ -3285,5 +3283,74 @@ mod tests {
         drop(passive);
         sys1.shutdown().await.unwrap();
         sys2.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn g3_broadcast_message_allows_rolling_upgrade_versions_and_catches_inner_collisions() {
+        use crate::id::{CodecId, ProtocolId, ProtocolVersion};
+        use crate::multicast::BroadcastMessage;
+        use crate::protocol::{Payload, Protocol, stable_protocol_id};
+        use crate::request::promise::RawReplyRoute;
+
+        const ROLL_ID: ProtocolId = stable_protocol_id("raf.test.g3.rolling_feed");
+
+        struct FeedV1;
+        impl Protocol for FeedV1 {
+            const WIRE_NAME: &'static str = "raf.test.g3.rolling_feed";
+            const PROTOCOL_ID: ProtocolId = ROLL_ID;
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            type BlockingMessage = Self;
+            fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(_) => Self,
+                }
+            }
+        }
+
+        struct FeedV2;
+        impl Protocol for FeedV2 {
+            const WIRE_NAME: &'static str = "raf.test.g3.rolling_feed";
+            const PROTOCOL_ID: ProtocolId = ROLL_ID;
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(2);
+            const MIN_COMPATIBLE_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            type BlockingMessage = Self;
+            fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(_) => Self,
+                }
+            }
+        }
+
+        struct FeedCollision;
+        impl Protocol for FeedCollision {
+            const WIRE_NAME: &'static str = "raf.test.g3.unrelated_collision";
+            const PROTOCOL_ID: ProtocolId = ROLL_ID;
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
+            const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            type BlockingMessage = Self;
+            fn into_blocking_message(payload: Payload<Self>, _: Option<RawReplyRoute>) -> Self {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(_) => Self,
+                }
+            }
+        }
+
+        let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+        // Rolling-upgrade versions of the same inner wire name MUST coexist in one ActorSystem (`G3`).
+        sys.register_protocol::<BroadcastMessage<FeedV1>>().unwrap();
+        sys.register_protocol::<BroadcastMessage<FeedV2>>().unwrap();
+        // Distinct inner wire name colliding on `PROTOCOL_ID` MUST still be rejected.
+        assert_eq!(
+            sys.register_protocol::<BroadcastMessage<FeedCollision>>()
+                .unwrap_err()
+                .code,
+            ErrorCode::AlreadyRegistered
+        );
+        sys.shutdown().await.unwrap();
     }
 }

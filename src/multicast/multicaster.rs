@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use crate::actor::{Actor, ActorRef, Context};
 use crate::blocking::{BlockingActor, BlockingCtx};
@@ -35,15 +35,15 @@ pub struct BroadcastReport {
     /// Number of subscribers skipped (and lazily pruned) because they had
     /// terminated or closed.
     pub closed: usize,
-    /// Number of remote subscribers skipped because encoding the broadcast
-    /// payload failed (e.g. `FrameTooLarge` or unexported embedded `ActorRef`).
+    /// Number of remote subscribers skipped because encoding or framing the
+    /// broadcast payload failed (e.g. `FrameTooLarge` or unexported embedded
+    /// `ActorRef`).
     pub encode_failed: usize,
 }
 
 struct MemberSlot<P: Protocol> {
     addr: ActorAddr,
     actor: ActorRef<P>,
-    terminated: Arc<AtomicBool>,
     attachment_id: AttachmentId,
 }
 
@@ -51,6 +51,10 @@ struct MemberSlot<P: Protocol> {
 /// `O(1)` address-to-slot index map, avoiding `O(N^2)` subscribe/unsubscribe
 /// churn while keeping small groups (`<= 16`) zero-overhead and `const fn new()`.
 const INDEX_PROMOTE_THRESHOLD: usize = 16;
+
+/// Hysteresis threshold below which `Multicaster` drops its auxiliary index map
+/// to reclaim memory after bulk unsubscriptions (`GP4`).
+const INDEX_DEMOTE_THRESHOLD: usize = INDEX_PROMOTE_THRESHOLD / 2;
 
 /// Embeddable single-protocol multicast fan-out container holding strong
 /// [`ActorRef<P>`] subscriber references with automatic lazy termination cleanup
@@ -61,6 +65,12 @@ const INDEX_PROMOTE_THRESHOLD: usize = 16;
 pub struct Multicaster<P: Protocol> {
     members: Vec<MemberSlot<P>>,
     index: Option<HashMap<ActorAddr, usize>>,
+    /// Lazily allocated single shared counter incremented by each member's
+    /// `attach_on_terminate` callback and decremented whenever a slot whose
+    /// callback already drained is removed. Eliminates per-member
+    /// `Arc<AtomicBool>` allocations and pointer chasing during fan-out while
+    /// keeping `len()` / `is_empty()` strictly `O(1)` and `new()` `const fn` (`GP1`).
+    dead_count: Option<Arc<AtomicIsize>>,
 }
 
 impl<P: Protocol> Multicaster<P> {
@@ -70,6 +80,7 @@ impl<P: Protocol> Multicaster<P> {
         Self {
             members: Vec::new(),
             index: None,
+            dead_count: None,
         }
     }
 
@@ -95,6 +106,19 @@ impl<P: Protocol> Multicaster<P> {
         removed
     }
 
+    /// Removes `members[pos]`, revokes its termination hook, and reconciles
+    /// `dead_count` if the callback had already been drained by termination.
+    /// Returns `true` if the hook was still live and revoked cleanly.
+    #[inline]
+    fn remove_slot_and_detach(&mut self, pos: usize) -> (MemberSlot<P>, bool) {
+        let removed = self.swap_remove_slot(pos);
+        let was_detached = removed.actor.detach_on_terminate(removed.attachment_id);
+        if !was_detached && let Some(ref dc) = self.dead_count {
+            dc.fetch_sub(1, Ordering::AcqRel);
+        }
+        (removed, was_detached)
+    }
+
     fn ensure_index(&mut self) {
         if self.index.is_none() && self.members.len() >= INDEX_PROMOTE_THRESHOLD {
             let mut map = HashMap::with_capacity(self.members.len() * 2);
@@ -105,27 +129,69 @@ impl<P: Protocol> Multicaster<P> {
         }
     }
 
+    /// Reclaims over-allocated `members` / `index` capacity after bulk removal
+    /// with hysteresis to avoid allocation oscillation (`GP4`).
+    fn maybe_shrink(&mut self) {
+        let len = self.members.len();
+        if len == 0 {
+            self.index = None;
+            if self.members.capacity() > 64 {
+                self.members.shrink_to_fit();
+            }
+            return;
+        }
+        if len <= INDEX_DEMOTE_THRESHOLD && self.index.is_some() {
+            self.index = None;
+        }
+        if self.members.capacity() >= 128 && len.saturating_mul(4) <= self.members.capacity() {
+            self.members.shrink_to(len.saturating_mul(2).max(16));
+        }
+        if let Some(ref mut map) = self.index
+            && map.capacity() >= 128
+            && map.len().saturating_mul(4) <= map.capacity()
+        {
+            map.shrink_to(map.len().saturating_mul(2).max(32));
+        }
+    }
+
     /// Subscribes `member` to this multicaster, returning `true` if newly added
-    /// or `false` if already subscribed or already terminated.
+    /// or `false` if already subscribed, already closed (including during
+    /// `on_exit`), or already terminated (`G1`).
     ///
     /// Keeps `member` strongly alive until unsubscribed, dropped, or `member`
     /// terminates via `quit`/`kill`/panic/shutdown.
     pub fn subscribe(&mut self, member: ActorRef<P>) -> bool {
+        if member.is_closed() {
+            return false;
+        }
         let addr = member.addr();
         if let Some(pos) = self.find_slot(addr) {
-            if !self.members[pos].terminated.load(Ordering::Acquire) {
+            if !self.members[pos].actor.is_closed() {
                 return false;
             }
-            let dead = self.swap_remove_slot(pos);
-            dead.actor.detach_on_terminate(dead.attachment_id);
+            let _ = self.remove_slot_and_detach(pos);
         }
 
-        let flag = Arc::new(AtomicBool::new(false));
-        let flag_for_cb = Arc::clone(&flag);
+        let dc = Arc::clone(
+            self.dead_count
+                .get_or_insert_with(|| Arc::new(AtomicIsize::new(0))),
+        );
+        let dc_for_cb = Arc::clone(&dc);
         let attachment_id = member.attach_on_terminate(move |_| {
-            flag_for_cb.store(true, Ordering::Release);
+            dc_for_cb.fetch_add(1, Ordering::Release);
         });
-        if attachment_id.is_none() || flag.load(Ordering::Acquire) {
+        if attachment_id.is_none() {
+            // `attach_on_terminate` ran the callback synchronously before
+            // returning `AttachmentId::NONE`; undo the +1 increment.
+            dc.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        // Reject actors that entered `on_exit` (`CLOSED_BIT` set) concurrently
+        // right before `attach_on_terminate` (`G1`).
+        if member.is_closed() {
+            if !member.detach_on_terminate(attachment_id) {
+                dc.fetch_sub(1, Ordering::AcqRel);
+            }
             return false;
         }
 
@@ -133,7 +199,6 @@ impl<P: Protocol> Multicaster<P> {
         self.members.push(MemberSlot {
             addr,
             actor: member,
-            terminated: flag,
             attachment_id,
         });
         if let Some(ref mut map) = self.index {
@@ -149,38 +214,64 @@ impl<P: Protocol> Multicaster<P> {
     /// and still live.
     pub fn unsubscribe(&mut self, addr: ActorAddr) -> bool {
         if let Some(pos) = self.find_slot(addr) {
-            let removed = self.swap_remove_slot(pos);
-            removed.actor.detach_on_terminate(removed.attachment_id);
-            !removed.terminated.load(Ordering::Acquire)
+            let (removed, was_detached) = self.remove_slot_and_detach(pos);
+            let was_live = was_detached && !removed.actor.is_closed();
+            self.maybe_shrink();
+            was_live
         } else {
             false
         }
     }
 
-    /// Returns the number of currently live subscribers.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.members
-            .iter()
-            .filter(|m| !m.terminated.load(Ordering::Acquire))
-            .count()
+    /// Immediately compacts all closed/terminated subscribers out of this
+    /// multicaster, releasing their strong references and shrinking excess
+    /// buffer capacity, returning the number of pruned slots (`GP4`).
+    pub fn prune(&mut self) -> usize {
+        let mut pruned = 0usize;
+        let mut i = 0;
+        while i < self.members.len() {
+            if self.members[i].actor.is_closed() {
+                let _ = self.remove_slot_and_detach(i);
+                pruned += 1;
+            } else {
+                i += 1;
+            }
+        }
+        if pruned > 0 {
+            self.maybe_shrink();
+        }
+        pruned
     }
 
-    /// Returns `true` if there are no live subscribers (`O(1)` short-circuiting).
+    /// Returns the number of currently live subscribers in `O(1)` (`GP1`).
+    #[inline]
+    pub fn len(&self) -> usize {
+        let dead = self
+            .dead_count
+            .as_ref()
+            .map_or(0usize, |c| c.load(Ordering::Acquire).max(0) as usize);
+        self.members.len().saturating_sub(dead)
+    }
+
+    /// Returns `true` if there are no live subscribers in `O(1)` (`GP1`).
     #[inline]
     pub fn is_empty(&self) -> bool {
-        !self
-            .members
-            .iter()
-            .any(|m| !m.terminated.load(Ordering::Acquire))
+        self.len() == 0
     }
 
     /// Broadcasts a `#[broadcast]`-typed message outside an actor context
-    /// (`sender = None`, `broadcaster = None`), wrapping it in a single `Arc<P>`
-    /// for zero-clone local fan-out.
+    /// (`sender = None`, `broadcaster = None`, `Priority::Normal`), wrapping it
+    /// in a single `Arc<P>` for zero-clone local fan-out.
     #[inline]
     pub fn push_msg<B: BroadcastPayload<P>>(&mut self, msg: B) -> BroadcastReport {
         self.push(msg.into_shared_protocol())
+    }
+
+    /// Broadcasts a `#[broadcast]`-typed message at [`Priority::High`] outside
+    /// an actor context (`sender = None`, `broadcaster = None`, `G2`).
+    #[inline]
+    pub fn push_msg_urgent<B: BroadcastPayload<P>>(&mut self, msg: B) -> BroadcastReport {
+        self.push_urgent(msg.into_shared_protocol())
     }
 
     /// Broadcasts a `#[broadcast]`-typed message from inside an event-based
@@ -195,11 +286,41 @@ impl<P: Protocol> Multicaster<P> {
         self.push_from(ctx, msg.into_shared_protocol())
     }
 
+    /// Broadcasts a `#[broadcast]`-typed message at [`Priority::High`] from
+    /// inside an event-based actor (`G2`).
+    #[inline]
+    pub fn push_msg_urgent_from<A: Actor, B: BroadcastPayload<P>>(
+        &mut self,
+        ctx: &Context<A>,
+        msg: B,
+    ) -> BroadcastReport {
+        self.push_urgent_from(ctx, msg.into_shared_protocol())
+    }
+
+    /// Broadcasts a `#[broadcast]`-typed message from inside a `BlockingActor`,
+    /// recording `sender = Some(ctx.self_addr())` and
+    /// `broadcaster = Some(ctx.self_addr())` (`GP4`).
+    #[inline]
+    pub fn push_msg_from_blocking<A: BlockingActor, B: BroadcastPayload<P>>(
+        &mut self,
+        ctx: &BlockingCtx<A>,
+        msg: B,
+    ) -> BroadcastReport {
+        self.push_from_blocking(ctx, msg.into_shared_protocol())
+    }
+
     /// Broadcasts a pre-wrapped `Arc<P>` outside an actor context
-    /// (`sender = None`, `broadcaster = None`).
+    /// (`sender = None`, `broadcaster = None`, `Priority::Normal`).
     #[inline]
     pub fn push(&mut self, msg: Arc<P>) -> BroadcastReport {
-        self.push_internal(msg, None, MessageOrigin::Direct)
+        self.push_internal(msg, None, MessageOrigin::Direct, Priority::Normal)
+    }
+
+    /// Broadcasts a pre-wrapped `Arc<P>` at [`Priority::High`] outside an actor
+    /// context (`sender = None`, `broadcaster = None`, `G2`).
+    #[inline]
+    pub fn push_urgent(&mut self, msg: Arc<P>) -> BroadcastReport {
+        self.push_internal(msg, None, MessageOrigin::Direct, Priority::High)
     }
 
     /// Broadcasts a pre-wrapped `Arc<P>` from inside an event-based actor,
@@ -212,6 +333,20 @@ impl<P: Protocol> Multicaster<P> {
             msg,
             Some(addr),
             MessageOrigin::Multicast { broadcaster: addr },
+            Priority::Normal,
+        )
+    }
+
+    /// Broadcasts a pre-wrapped `Arc<P>` at [`Priority::High`] from inside an
+    /// event-based actor (`G2`).
+    #[inline]
+    pub fn push_urgent_from<A: Actor>(&mut self, ctx: &Context<A>, msg: Arc<P>) -> BroadcastReport {
+        let addr = ctx.self_addr();
+        self.push_internal(
+            msg,
+            Some(addr),
+            MessageOrigin::Multicast { broadcaster: addr },
+            Priority::High,
         )
     }
 
@@ -229,17 +364,37 @@ impl<P: Protocol> Multicaster<P> {
             msg,
             Some(addr),
             MessageOrigin::Multicast { broadcaster: addr },
+            Priority::Normal,
         )
     }
 
-    /// Internal fan-out entry preserving an explicit logical `sender` and
-    /// `origin` (used by `BroadcastActor` to keep the original publisher's
-    /// `sender` while recording itself as `broadcaster`).
+    /// Broadcasts a pre-wrapped `Arc<P>` at [`Priority::High`] from inside a
+    /// `BlockingActor` (`G2`).
+    #[inline]
+    pub fn push_urgent_from_blocking<A: BlockingActor>(
+        &mut self,
+        ctx: &BlockingCtx<A>,
+        msg: Arc<P>,
+    ) -> BroadcastReport {
+        let addr = ctx.self_addr();
+        self.push_internal(
+            msg,
+            Some(addr),
+            MessageOrigin::Multicast { broadcaster: addr },
+            Priority::High,
+        )
+    }
+
+    /// Internal fan-out entry preserving an explicit logical `sender`,
+    /// `origin`, and `priority` (used by `BroadcastActor` to keep the original
+    /// publisher's `sender` and `.urgent()` priority while recording itself as
+    /// `broadcaster`).
     pub(crate) fn push_internal(
         &mut self,
         msg: Arc<P>,
         sender: Option<ActorAddr>,
         origin: MessageOrigin,
+        priority: Priority,
     ) -> BroadcastReport {
         let mut report = BroadcastReport::default();
         if !msg.is_broadcast_variant() {
@@ -298,11 +453,20 @@ impl<P: Protocol> Multicaster<P> {
         #[cfg(feature = "remote")]
         let mut remote_cache = RemoteCache::Empty;
 
+        // Fast-path skip of per-member dead checks when zero termination
+        // callbacks have fired (`GP1`); if a member closed mid-flight,
+        // `push_envelope` / `encode_broadcast_body` / `send_preencoded_one_way`
+        // still detects it immediately and evicts the slot cleanly.
+        let has_dead = self
+            .dead_count
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire) > 0);
+        let mut msg = Some(msg);
         let mut i = 0;
         while i < self.members.len() {
-            if self.members[i].terminated.load(Ordering::Acquire) {
+            if has_dead && self.members[i].actor.is_closed() {
                 report.closed += 1;
-                let _ = self.swap_remove_slot(i);
+                let _ = self.remove_slot_and_detach(i);
                 continue;
             }
 
@@ -313,7 +477,8 @@ impl<P: Protocol> Multicaster<P> {
                     let has_broadcaster = origin.broadcaster().is_some();
                     let has_source_node =
                         sender.is_some_and(|s| s.node_id != proxy.local_node_id());
-                    match proxy.encode_broadcast_body(&msg, has_broadcaster, has_source_node) {
+                    let msg_ref = msg.as_ref().expect("broadcast Arc still owned");
+                    match proxy.encode_broadcast_body(msg_ref, has_broadcaster, has_source_node) {
                         Ok((variant_id, body)) => {
                             remote_cache
                                 .insert(sys_key, CachedRemoteEntry::Encoded { variant_id, body });
@@ -333,8 +498,7 @@ impl<P: Protocol> Multicaster<P> {
                                 | SendError::NoRouteToReceivingNode
                                 | SendError::SystemShutdown => {
                                     report.closed += 1;
-                                    let removed = self.swap_remove_slot(i);
-                                    removed.actor.detach_on_terminate(removed.attachment_id);
+                                    let _ = self.remove_slot_and_detach(i);
                                 }
                             }
                             continue;
@@ -346,14 +510,9 @@ impl<P: Protocol> Multicaster<P> {
                     .get(sys_key)
                     .expect("cache entry inserted above")
                 {
-                    CachedRemoteEntry::Encoded { variant_id, body } => proxy
-                        .send_preencoded_one_way(
-                            sender,
-                            origin,
-                            Priority::Normal,
-                            *variant_id,
-                            body,
-                        ),
+                    CachedRemoteEntry::Encoded { variant_id, body } => {
+                        proxy.send_preencoded_one_way(sender, origin, priority, *variant_id, body)
+                    }
                     CachedRemoteEntry::CodecFailed => {
                         // Codec failure (e.g. FrameTooLarge or unpublished ActorRef):
                         // do NOT evict healthy remote subscribers from the group, and
@@ -369,32 +528,39 @@ impl<P: Protocol> Multicaster<P> {
                         report.accepted += 1;
                         i += 1;
                     }
-                    Err(SendError::MailboxFull | SendError::WriteQueueFull) => {
+                    Err(crate::remote::proxy::RemoteEncodeError::Codec(_)) => {
+                        report.encode_failed += 1;
+                        i += 1;
+                    }
+                    Err(crate::remote::proxy::RemoteEncodeError::Send(
+                        SendError::MailboxFull | SendError::WriteQueueFull,
+                    )) => {
                         report.mailbox_full += 1;
                         i += 1;
                     }
-                    Err(
+                    Err(crate::remote::proxy::RemoteEncodeError::Send(
                         SendError::ActorStopped
                         | SendError::ProxyUnreachable
                         | SendError::ActorUnpublished
                         | SendError::NoRouteToReceivingNode
                         | SendError::SystemShutdown,
-                    ) => {
+                    )) => {
                         report.closed += 1;
-                        let removed = self.swap_remove_slot(i);
-                        removed.actor.detach_on_terminate(removed.attachment_id);
+                        let _ = self.remove_slot_and_detach(i);
                     }
                 }
                 continue;
             }
 
             let target_addr = self.members[i].addr;
-            let env = Envelope::one_way(
-                sender,
-                Priority::Normal,
-                origin,
-                Payload::Shared(Arc::clone(&msg)),
-            );
+            // Move the original `Arc<P>` directly into the final local slot to
+            // avoid an unnecessary `Arc::clone` + `Arc::drop` atomic RMW pair (`GP5`).
+            let shared = if i + 1 == self.members.len() {
+                msg.take().expect("broadcast Arc still owned")
+            } else {
+                Arc::clone(msg.as_ref().expect("broadcast Arc still owned"))
+            };
+            let env = Envelope::one_way(sender, priority, origin, Payload::Shared(shared));
 
             match self.members[i].actor.push_envelope(env) {
                 Ok(_) => {
@@ -416,12 +582,14 @@ impl<P: Protocol> Multicaster<P> {
                 )) => {
                     report.closed += 1;
                     undelivered.discard_on_close(target_addr);
-                    let removed = self.swap_remove_slot(i);
-                    removed.actor.detach_on_terminate(removed.attachment_id);
+                    let _ = self.remove_slot_and_detach(i);
                 }
             }
         }
 
+        if report.closed > 0 {
+            self.maybe_shrink();
+        }
         report
     }
 }
@@ -502,5 +670,107 @@ mod tests {
         assert_eq!(hdr.on_terminate_len(), 1);
         drop(mc);
         assert_eq!(hdr.on_terminate_len(), 0);
+    }
+
+    #[test]
+    fn g1_subscribe_rejects_closed_actor_in_on_exit_without_leaking_hooks() {
+        let addr = ActorAddr::new(NodeId(1), ActorId(201));
+        let (strong, anchor) =
+            HostAnchor::<McProto, ()>::allocate(addr, None, WakeSlot::new_async(), ());
+        let member = ActorRef::from_local(strong);
+        let hdr = member.local_weak_header();
+
+        // Simulate `on_exit` window: `CLOSED_BIT` set while `terminated_reason` is still `None`.
+        anchor.header().mark_closed();
+        assert!(member.is_closed());
+
+        let mut mc = Multicaster::<McProto>::new();
+        assert!(!mc.subscribe(member.clone()));
+        assert_eq!(mc.len(), 0);
+        assert!(mc.is_empty());
+        assert_eq!(hdr.on_terminate_len(), 0);
+
+        // Already-subscribed member entering `on_exit` is cleanly rejected on
+        // `unsubscribe` (returns `false`) and detaches its hook without drifting `dead_count`.
+        let addr2 = ActorAddr::new(NodeId(1), ActorId(202));
+        let (strong2, anchor2) =
+            HostAnchor::<McProto, ()>::allocate(addr2, None, WakeSlot::new_async(), ());
+        let member2 = ActorRef::from_local(strong2);
+        let hdr2 = member2.local_weak_header();
+        assert!(mc.subscribe(member2.clone()));
+        assert_eq!(mc.len(), 1);
+        anchor2.header().mark_closed();
+        assert!(!mc.unsubscribe(addr2));
+        assert_eq!(hdr2.on_terminate_len(), 0);
+        assert_eq!(mc.len(), 0);
+        assert_eq!(
+            mc.dead_count
+                .as_ref()
+                .map_or(0, |c| c.load(Ordering::Acquire)),
+            0
+        );
+    }
+
+    #[test]
+    fn gp1_gp4_gp5_shared_dead_count_o1_len_prune_shrink_and_last_arc_move() {
+        let mut mc = Multicaster::<McProto>::new();
+        let mut anchors = Vec::with_capacity(256);
+        let mut refs = Vec::with_capacity(256);
+        for i in 0..256u64 {
+            let addr = ActorAddr::new(NodeId(1), ActorId(300 + i));
+            let (strong, anchor) =
+                HostAnchor::<McProto, ()>::allocate(addr, None, WakeSlot::new_async(), ());
+            let r = ActorRef::from_local(strong);
+            assert!(mc.subscribe(r.clone()));
+            anchors.push(anchor);
+            refs.push(r);
+        }
+        assert_eq!(mc.len(), 256);
+        assert!(mc.index.is_some());
+
+        // Terminate 250 subscribers: `len()` MUST drop to 6 in O(1) without calling `push()`.
+        for anchor in anchors.iter().take(250) {
+            anchor.header().mark_closed();
+            anchor
+                .header()
+                .notify_terminated(&crate::error::ExitReason::Normal);
+        }
+        assert_eq!(mc.len(), 6);
+        assert!(!mc.is_empty());
+
+        // `prune()` removes all 250 dead slots, resets `dead_count` to 0, demotes
+        // `index`, and shrinks excess Vec capacity (`GP4`).
+        let pruned = mc.prune();
+        assert_eq!(pruned, 250);
+        assert_eq!(mc.len(), 6);
+        assert_eq!(mc.members.len(), 6);
+        assert!(mc.index.is_none());
+        assert!(mc.members.capacity() <= 64);
+        assert_eq!(
+            mc.dead_count
+                .as_ref()
+                .map_or(0, |c| c.load(Ordering::Acquire)),
+            0
+        );
+
+        let report = mc.push(Arc::new(McProto::Tick));
+        assert_eq!(report.accepted, 6);
+        assert_eq!(report.closed, 0);
+
+        // Unsubscribe down to 1 live subscriber and verify GP5 moves the sole
+        // `Arc<McProto>` directly without an extra `Arc::clone`!
+        for r in &refs[250..255] {
+            assert!(mc.unsubscribe(r.addr()));
+        }
+        assert_eq!(mc.len(), 1);
+        let msg = Arc::new(McProto::Tick);
+        let weak = Arc::downgrade(&msg);
+        let report_last = mc.push(msg);
+        assert_eq!(report_last.accepted, 1);
+        assert_eq!(
+            weak.strong_count(),
+            1,
+            "GP5: final local subscriber must receive original Arc without extra clone"
+        );
     }
 }
