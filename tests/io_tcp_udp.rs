@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use raf::io::{
-    ConnId, LengthEndian, ReadControlHandle, ReadPolicy, TcpConnConfig, TcpConnEvent, TcpServer,
-    TcpServerConfig, TcpServerEvent, TcpWriterHandle, UdpConfig, UdpEndpoint, UdpEvent, UdpHandle,
-};
 #[cfg(feature = "tls")]
-use raf::io::{IoCloseReason, TcpClient};
+use raf::io::IoCloseReason;
+use raf::io::{
+    ConnId, LengthEndian, ReadControlHandle, ReadPolicy, TcpClient, TcpConnConfig, TcpConnEvent,
+    TcpServer, TcpServerConfig, TcpServerEvent, TcpWriterHandle, UdpConfig, UdpEndpoint, UdpEvent,
+    UdpHandle,
+};
 use raf::prelude::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -941,5 +942,389 @@ async fn s52_udp_loopback_multicast_and_unix_reuse_port() {
         h2.close();
     }
 
+    sys.shutdown().await.unwrap();
+}
+
+// ── IO Audit Regression Tests (IO-B2, IO-B3, IO-B5, IO-B6, IO-B7, IO-P6) ────
+
+struct UdpReplyAndQuitActor {
+    handle: Arc<std::sync::Mutex<Option<UdpHandle>>>,
+}
+
+impl Actor for UdpReplyAndQuitActor {
+    type Protocol = UdpTestProto;
+}
+
+impl UdpTestProtoHandler for UdpReplyAndQuitActor {
+    fn handle_set_handle(&mut self, _ctx: &mut Context<Self>, msg: SetUdpHandle) {
+        *self.handle.lock().unwrap() = Some(msg.0);
+    }
+
+    fn handle_event(&mut self, ctx: &mut Context<Self>, msg: UdpEvMsg) {
+        if let UdpEvent::Datagram { peer_addr, .. } = msg.0 {
+            if let Some(h) = self.handle.lock().unwrap().as_ref() {
+                let _ = h.try_send_to(peer_addr, Bytes::from_static(b"final-udp-reply"));
+            }
+            ctx.quit(ExitReason::Normal);
+        }
+    }
+}
+
+#[tokio::test]
+async fn io_b2_udp_graceful_actor_exit_drains_final_queued_datagram() {
+    let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+    let handle_slot: Arc<std::sync::Mutex<Option<UdpHandle>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let actor = sys
+        .spawn_ready(UdpReplyAndQuitActor {
+            handle: Arc::clone(&handle_slot),
+        })
+        .await
+        .unwrap();
+
+    let udp = UdpEndpoint::bind(
+        &sys,
+        "127.0.0.1:0".parse().unwrap(),
+        UdpConfig::default(),
+        actor,
+        UdpEvMsg,
+    )
+    .await
+    .unwrap();
+    let srv_addr = udp.local_addr();
+    *handle_slot.lock().unwrap() = Some(udp.clone());
+
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    peer.send_to(b"trigger-quit", srv_addr).await.unwrap();
+
+    let mut buf = [0u8; 64];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut buf))
+        .await
+        .expect("IO-B2: final UDP reply queued right before ctx.quit(Normal) must not be dropped")
+        .unwrap();
+    assert_eq!(&buf[..n], b"final-udp-reply");
+
+    // Once drained, the UDP endpoint must transition cleanly to closed.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !udp.is_closed() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    sys.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "tls")]
+#[derive(Clone, Debug)]
+struct QuitGracefully;
+
+#[cfg(feature = "tls")]
+#[derive(Protocol, Clone, Debug)]
+#[protocol(name = "raf.test.io_audit.quit_broker")]
+enum QuitBrokerProto {
+    Event(BrokerEv),
+    Quit(QuitGracefully),
+}
+
+#[cfg(feature = "tls")]
+struct GracefulQuitBroker;
+
+#[cfg(feature = "tls")]
+impl Actor for GracefulQuitBroker {
+    type Protocol = QuitBrokerProto;
+}
+
+#[cfg(feature = "tls")]
+impl QuitBrokerProtoHandler for GracefulQuitBroker {
+    fn handle_event(&mut self, _ctx: &mut Context<Self>, _msg: BrokerEv) {}
+
+    fn handle_quit(&mut self, ctx: &mut Context<Self>, _msg: QuitGracefully) {
+        ctx.quit(ExitReason::Normal);
+    }
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn io_b5_tcp_broker_graceful_exit_aborts_stalled_tls_handshake_immediately() {
+    use raf::{TlsIdentity, TlsServerConfig};
+
+    let mut ca_params = rcgen::CertificateParams::new(vec!["raf-iob5-ca".to_owned()]).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    let srv_params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    let srv_key = rcgen::KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+
+    let srv_tls = TlsServerConfig::new(
+        TlsIdentity::from_pem(
+            srv_cert.pem().as_bytes(),
+            srv_key.serialize_pem().as_bytes(),
+        )
+        .unwrap(),
+    )
+    .with_alpn_protocols(vec![]);
+
+    let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+    let broker = sys.spawn_ready(GracefulQuitBroker).await.unwrap();
+
+    let srv_cfg = TcpServerConfig {
+        tls: Some(srv_tls),
+        // Intentionally huge handshake timeout: graceful broker exit MUST abort
+        // the stalled TLS handshake immediately without waiting 10 seconds!
+        tls_handshake_timeout: Duration::from_secs(10),
+        ..TcpServerConfig::default()
+    };
+    let server = TcpServer::bind_broker(&sys, srv_cfg, broker.clone(), BrokerEv)
+        .await
+        .unwrap();
+
+    // Open a raw TCP connection and deliberately send NO ClientHello so the
+    // server sits inside `finish_accepted_stream`.
+    let _stalled_peer = TcpStream::connect(server.local_addr()).await.unwrap();
+    let accept_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while server.active_connections() == 0 {
+        assert!(tokio::time::Instant::now() < accept_deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Gracefully stop the broker (`ExitReason::Normal`) — NOT `server.close()`.
+    anon_mail(QuitGracefully).send(&broker).unwrap();
+
+    let start = tokio::time::Instant::now();
+    let retire_deadline = start + Duration::from_secs(2);
+    while server.active_connections() != 0 {
+        assert!(
+            tokio::time::Instant::now() < retire_deadline,
+            "IO-B5: stalled TLS handshake must be aborted immediately on graceful broker exit"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "IO-B5: handshake teardown took {:?}, expected well under 10s tls_handshake_timeout",
+        start.elapsed()
+    );
+
+    sys.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn io_b3_tls_explicit_flush_completes_and_respects_graceful_retire() {
+    use raf::{TlsCaBundle, TlsClientConfig, TlsIdentity, TlsServerConfig};
+
+    let mut ca_params = rcgen::CertificateParams::new(vec!["raf-iob3-ca".to_owned()]).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    let srv_params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    let srv_key = rcgen::KeyPair::generate().unwrap();
+    let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+
+    let ca_bundle = TlsCaBundle::from_pem(ca_cert.pem().as_bytes()).unwrap();
+    let srv_tls = TlsServerConfig::new(
+        TlsIdentity::from_pem(
+            srv_cert.pem().as_bytes(),
+            srv_key.serialize_pem().as_bytes(),
+        )
+        .unwrap(),
+    )
+    .with_alpn_protocols(vec![]);
+
+    let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+    let broker = sys.spawn_ready(GracefulQuitBroker).await.unwrap();
+    let srv = TcpServer::bind_broker(
+        &sys,
+        TcpServerConfig {
+            tls: Some(srv_tls),
+            ..TcpServerConfig::default()
+        },
+        broker.clone(),
+        BrokerEv,
+    )
+    .await
+    .unwrap();
+
+    let ack_count = Arc::new(AtomicUsize::new(0));
+    let ack_notify = Arc::new(Notify::new());
+    struct FlushCollector {
+        ack_count: Arc<AtomicUsize>,
+        ack_notify: Arc<Notify>,
+    }
+    impl Actor for FlushCollector {
+        type Protocol = PerConnProto;
+    }
+    impl PerConnProtoHandler for FlushCollector {
+        fn handle_event(&mut self, _ctx: &mut Context<Self>, msg: ConnEv) {
+            if matches!(msg.0, TcpConnEvent::WriteAck { .. }) {
+                self.ack_count.fetch_add(1, Ordering::AcqRel);
+                self.ack_notify.notify_waiters();
+            }
+        }
+    }
+
+    let cli_actor = sys
+        .spawn_ready(FlushCollector {
+            ack_count: Arc::clone(&ack_count),
+            ack_notify: Arc::clone(&ack_notify),
+        })
+        .await
+        .unwrap();
+    let cli_tls = TlsClientConfig::new(ca_bundle)
+        .with_server_name("localhost")
+        .with_alpn_protocols(vec![]);
+    let conn = TcpClient::connect(
+        &sys,
+        srv.local_addr(),
+        TcpConnConfig {
+            ack_writes: true,
+            tls: Some(cli_tls),
+            ..TcpConnConfig::default()
+        },
+        cli_actor,
+        ConnEv,
+    )
+    .await
+    .unwrap();
+
+    // Trigger explicit empty-batch TLS flush (`else if explicit_flush` path).
+    conn.writer().flush().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while ack_count.load(Ordering::Acquire) == 0 {
+        assert!(tokio::time::Instant::now() < deadline);
+        let _ = tokio::time::timeout(Duration::from_millis(50), ack_notify.notified()).await;
+    }
+
+    // Graceful broker exit + client shutdown_write must unwind promptly.
+    anon_mail(QuitGracefully).send(&broker).unwrap();
+    conn.writer().shutdown_write();
+    let close_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while srv.active_connections() != 0 {
+        assert!(tokio::time::Instant::now() < close_dl);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sys.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn io_b6_tcp_shutdown_write_interrupted_by_system_shutdown_marks_closed() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _accept_task = tokio::spawn(async move {
+        let (_sock, _) = listener.accept().await.unwrap();
+        // Hold peer socket open so read half does not observe EOF before system shutdown.
+        std::future::pending::<()>().await;
+    });
+
+    let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+    struct NoopConnActor;
+    impl Actor for NoopConnActor {
+        type Protocol = PerConnProto;
+    }
+    impl PerConnProtoHandler for NoopConnActor {
+        fn handle_event(&mut self, _ctx: &mut Context<Self>, _msg: ConnEv) {}
+    }
+    let actor = sys.spawn_ready(NoopConnActor).await.unwrap();
+    let conn = TcpClient::connect(&sys, addr, TcpConnConfig::default(), actor, ConnEv)
+        .await
+        .unwrap();
+
+    conn.writer()
+        .try_write(Bytes::from_static(b"half-close-payload"))
+        .unwrap();
+    conn.writer().shutdown_write();
+    sys.shutdown().await.unwrap();
+
+    assert!(
+        conn.writer().is_closed(),
+        "IO-B6: writer handle must report is_closed() == true after SystemShutdown interrupts shutdown_write()"
+    );
+}
+
+#[tokio::test]
+async fn io_b7_and_io_p6_ack_writes_bidirectional_and_udp_ip_literal_connect() {
+    let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+
+    let srv_events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let srv_notify = Arc::new(Notify::new());
+    let srv_actor = sys
+        .spawn_ready(UdpCollectorActor {
+            events: Arc::clone(&srv_events),
+            notify: Arc::clone(&srv_notify),
+            delay: None,
+        })
+        .await
+        .unwrap();
+    let srv = UdpEndpoint::bind(
+        &sys,
+        "127.0.0.1:0".parse().unwrap(),
+        UdpConfig {
+            ack_writes: true,
+            ..UdpConfig::default()
+        },
+        srv_actor,
+        UdpEvMsg,
+    )
+    .await
+    .unwrap();
+
+    let cli_events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cli_notify = Arc::new(Notify::new());
+    let cli_actor = sys
+        .spawn_ready(UdpCollectorActor {
+            events: Arc::clone(&cli_events),
+            notify: Arc::clone(&cli_notify),
+            delay: None,
+        })
+        .await
+        .unwrap();
+    // Exercises `IO-P6b` IP-literal fast path on `UdpEndpoint::connect_host` + `ack_writes`.
+    let cli = UdpEndpoint::connect_host(
+        &sys,
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1",
+        srv.local_addr().port(),
+        UdpConfig {
+            ack_writes: true,
+            ..UdpConfig::default()
+        },
+        cli_actor,
+        UdpEvMsg,
+    )
+    .await
+    .unwrap();
+
+    // Burst outbound sends with `ack_writes = true` while simultaneously sending
+    // inbound datagrams to confirm bounded ack batches do not starve reads (`IO-B7`).
+    for i in 0..128u8 {
+        cli.send_async(Bytes::from(vec![i; 16])).await.unwrap();
+    }
+    srv.send_to_async(cli.local_addr(), Bytes::from_static(b"inbound-probe"))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let got_probe = cli_events.lock().unwrap().iter().any(
+            |ev| matches!(ev, UdpEvent::Datagram { data, .. } if data.as_ref() == b"inbound-probe"),
+        );
+        let got_acks = cli_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|ev| matches!(ev, UdpEvent::Sent { .. }))
+            .count();
+        if got_probe && got_acks == 128 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        let _ = tokio::time::timeout(Duration::from_millis(20), cli_notify.notified()).await;
+    }
+
+    cli.close();
+    srv.close();
     sys.shutdown().await.unwrap();
 }

@@ -27,7 +27,10 @@ fn resolve_crypto_provider() -> Arc<CryptoProvider> {
         .unwrap_or_else(|| Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()))
 }
 
-fn build_root_store(bundle: &TlsCaBundle) -> Result<RootCertStore, ActorError> {
+fn build_root_store(bundle: &TlsCaBundle) -> Result<Arc<RootCertStore>, ActorError> {
+    if let Some(cached) = bundle.cached_root_store().get() {
+        return Ok(Arc::clone(cached));
+    }
     let mut store = RootCertStore::empty();
     let (added, ignored) = store.add_parsable_certificates(bundle.certs().iter().cloned());
     if added == 0 {
@@ -36,7 +39,9 @@ fn build_root_store(bundle: &TlsCaBundle) -> Result<RootCertStore, ActorError> {
             format!("TLS CA bundle contained zero usable root certificates (ignored={ignored})"),
         ));
     }
-    Ok(store)
+    let built = Arc::new(store);
+    let _ = bundle.cached_root_store().set(Arc::clone(&built));
+    Ok(bundle.cached_root_store().get().map_or(built, Arc::clone))
 }
 
 /// Builds an immutable [`TlsAcceptor`] from [`TlsServerConfig`].
@@ -73,7 +78,7 @@ pub(crate) fn build_tls_acceptor(cfg: &TlsServerConfig) -> Result<TlsAcceptor, A
 
             let builder = match client_ca {
                 Some(client_ca) => {
-                    let roots = Arc::new(build_root_store(client_ca)?);
+                    let roots = build_root_store(client_ca)?;
                     let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider)
                         .build()
                         .map_err(|err| {
@@ -101,14 +106,16 @@ pub(crate) fn build_tls_acceptor(cfg: &TlsServerConfig) -> Result<TlsAcceptor, A
     }
 }
 
-/// Builds an immutable [`TlsConnector`] from [`TlsClientConfig`].
+/// Builds (or returns the cached) immutable [`ClientConfig`] from [`TlsClientConfig`].
 ///
 /// Certificate chain and SAN (`DnsName` or `IpAddress`) verification are
 /// **unconditionally enabled** (RAF intentionally exposes no API to skip TLS
 /// verification). Applies ALPN protocols (`["raf/1"]` by default) or preserves
 /// a custom [`ClientConfig`] supplied via `from_rustls`.
 #[allow(dead_code)]
-pub(crate) fn build_tls_connector(cfg: &TlsClientConfig) -> Result<TlsConnector, ActorError> {
+pub(crate) fn build_tls_client_config(
+    cfg: &TlsClientConfig,
+) -> Result<Arc<ClientConfig>, ActorError> {
     match &cfg.kind {
         TlsClientConfigKind::Custom {
             config,
@@ -117,15 +124,14 @@ pub(crate) fn build_tls_connector(cfg: &TlsClientConfig) -> Result<TlsConnector,
             if let Some(msg) = mutator_error {
                 return Err(ActorError::with_message(ErrorCode::InvalidArgument, *msg));
             }
-            Ok(TlsConnector::from(Arc::clone(config)))
+            Ok(Arc::clone(config))
         }
-        TlsClientConfigKind::Standard {
-            root_ca,
-            identity,
-            alpn_protocols,
-        } => {
+        TlsClientConfigKind::Standard(std_cfg) => {
+            if let Some(cached) = std_cfg.cached_config.get() {
+                return Ok(Arc::clone(cached));
+            }
             let provider = resolve_crypto_provider();
-            let roots = build_root_store(root_ca)?;
+            let roots = build_root_store(&std_cfg.root_ca)?;
 
             let builder = ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
@@ -137,7 +143,7 @@ pub(crate) fn build_tls_connector(cfg: &TlsClientConfig) -> Result<TlsConnector,
                 })?
                 .with_root_certificates(roots);
 
-            let mut client_config = match identity {
+            let mut client_config = match &std_cfg.identity {
                 Some(identity) => {
                     let (certs, key) = identity.clone_parts_internal();
                     builder.with_client_auth_cert(certs, key).map_err(|err| {
@@ -149,11 +155,19 @@ pub(crate) fn build_tls_connector(cfg: &TlsClientConfig) -> Result<TlsConnector,
                 }
                 None => builder.with_no_client_auth(),
             };
-            client_config.alpn_protocols = alpn_protocols.clone();
+            client_config.alpn_protocols = std_cfg.alpn_protocols.clone();
 
-            Ok(TlsConnector::from(Arc::new(client_config)))
+            let built = Arc::new(client_config);
+            let _ = std_cfg.cached_config.set(Arc::clone(&built));
+            Ok(std_cfg.cached_config.get().map_or(built, Arc::clone))
         }
     }
+}
+
+/// Builds an immutable [`TlsConnector`] from [`TlsClientConfig`].
+#[allow(dead_code)]
+pub(crate) fn build_tls_connector(cfg: &TlsClientConfig) -> Result<TlsConnector, ActorError> {
+    Ok(TlsConnector::from(build_tls_client_config(cfg)?))
 }
 
 /// Resolves the [`ServerName`] for TLS SNI and SAN verification:
@@ -664,5 +678,36 @@ mod tests {
                 assert_eq!(err.code, ErrorCode::InvalidArgument);
             }
         }
+    }
+
+    #[test]
+    fn io_p4_tls_ca_bundle_and_client_config_cache_reuse_arc_and_invalidate_on_mutation() {
+        let pki = TestPki::new("io-p4-ca");
+        let ca1 = TlsCaBundle::from_pem(pki.ca_pem.as_bytes()).unwrap();
+        let ca2 = ca1.clone();
+
+        let cli1 = TlsClientConfig::new(ca1.clone());
+        let built1 = cli1.build_rustls_config().unwrap();
+        let built1_again = cli1.build_rustls_config().unwrap();
+        assert!(
+            Arc::ptr_eq(&built1, &built1_again),
+            "IO-P4: repeated build_rustls_config on same TlsClientConfig must reuse cached Arc"
+        );
+
+        let store1 = ca1.cached_root_store().get().expect("root store cached");
+        let store2 = ca2
+            .cached_root_store()
+            .get()
+            .expect("cloned TlsCaBundle must share cached RootCertStore");
+        assert!(
+            Arc::ptr_eq(store1, store2),
+            "IO-P4: cloned TlsCaBundle must share parsed RootCertStore without re-parsing"
+        );
+
+        // Mutating ALPN invalidates cached ClientConfig and produces a fresh config.
+        let cli_mut = cli1.with_alpn_protocols(vec![b"custom/2".to_vec()]);
+        let built_mut = cli_mut.build_rustls_config().unwrap();
+        assert!(!Arc::ptr_eq(&built1, &built_mut));
+        assert_eq!(built_mut.alpn_protocols, vec![b"custom/2".to_vec()]);
     }
 }

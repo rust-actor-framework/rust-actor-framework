@@ -1108,7 +1108,8 @@ impl fmt::Debug for TlsIdentity {
 #[cfg(feature = "tls")]
 #[derive(Clone)]
 pub struct TlsCaBundle {
-    certs: Vec<CertificateDer<'static>>,
+    certs: Arc<[CertificateDer<'static>]>,
+    cached_root_store: Arc<std::sync::OnceLock<Arc<rustls::RootCertStore>>>,
 }
 
 #[cfg(feature = "tls")]
@@ -1116,7 +1117,10 @@ impl TlsCaBundle {
     /// Parses one or more PEM-encoded CA certificates from memory.
     pub fn from_pem(ca_pem: &[u8]) -> Result<Self, TlsConfigError> {
         let certs = parse_pem_certs(ca_pem)?;
-        Ok(Self { certs })
+        Ok(Self {
+            certs: Arc::from(certs),
+            cached_root_store: Arc::new(std::sync::OnceLock::new()),
+        })
     }
 
     /// Loads and parses one or more PEM-encoded CA certificates from disk.
@@ -1150,7 +1154,8 @@ impl TlsCaBundle {
             ));
         }
         Ok(Self {
-            certs: native.certs,
+            certs: Arc::from(native.certs),
+            cached_root_store: Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -1170,6 +1175,12 @@ impl TlsCaBundle {
     #[inline]
     pub(crate) fn certs(&self) -> &[CertificateDer<'static>] {
         &self.certs
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn cached_root_store(&self) -> &std::sync::OnceLock<Arc<rustls::RootCertStore>> {
+        &self.cached_root_store
     }
 }
 
@@ -1310,12 +1321,16 @@ impl TlsServerConfig {
 }
 
 #[cfg(feature = "tls")]
+pub(crate) struct StandardTlsClientConfig {
+    pub(crate) root_ca: TlsCaBundle,
+    pub(crate) identity: Option<TlsIdentity>,
+    pub(crate) alpn_protocols: Vec<Vec<u8>>,
+    pub(crate) cached_config: std::sync::OnceLock<Arc<rustls::ClientConfig>>,
+}
+
+#[cfg(feature = "tls")]
 pub(crate) enum TlsClientConfigKind {
-    Standard {
-        root_ca: TlsCaBundle,
-        identity: Option<TlsIdentity>,
-        alpn_protocols: Vec<Vec<u8>>,
-    },
+    Standard(Box<StandardTlsClientConfig>),
     Custom {
         config: Arc<rustls::ClientConfig>,
         mutator_error: Option<&'static str>,
@@ -1326,15 +1341,11 @@ pub(crate) enum TlsClientConfigKind {
 impl fmt::Debug for TlsClientConfigKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Standard {
-                root_ca,
-                identity,
-                alpn_protocols,
-            } => f
+            Self::Standard(std_cfg) => f
                 .debug_struct("Standard")
-                .field("root_ca", root_ca)
-                .field("identity", identity)
-                .field("alpn_protocols", alpn_protocols)
+                .field("root_ca", &std_cfg.root_ca)
+                .field("identity", &std_cfg.identity)
+                .field("alpn_protocols", &std_cfg.alpn_protocols)
                 .finish(),
             Self::Custom { mutator_error, .. } => f
                 .debug_struct("Custom")
@@ -1364,11 +1375,12 @@ impl TlsClientConfig {
     #[inline]
     pub fn new(root_ca: TlsCaBundle) -> Self {
         Self {
-            kind: TlsClientConfigKind::Standard {
+            kind: TlsClientConfigKind::Standard(Box::new(StandardTlsClientConfig {
                 root_ca,
                 identity: None,
                 alpn_protocols: vec![DEFAULT_TLS_ALPN.to_vec()],
-            },
+                cached_config: std::sync::OnceLock::new(),
+            })),
             server_name: None,
         }
     }
@@ -1401,8 +1413,9 @@ impl TlsClientConfig {
     #[inline]
     pub fn with_identity(mut self, identity: TlsIdentity) -> Self {
         match &mut self.kind {
-            TlsClientConfigKind::Standard { identity: slot, .. } => {
-                *slot = Some(identity);
+            TlsClientConfigKind::Standard(std_cfg) => {
+                std_cfg.identity = Some(identity);
+                std_cfg.cached_config = std::sync::OnceLock::new();
             }
             TlsClientConfigKind::Custom { mutator_error, .. } => {
                 *mutator_error = Some(
@@ -1428,8 +1441,9 @@ impl TlsClientConfig {
     #[inline]
     pub fn with_alpn_protocols(mut self, protocols: Vec<Vec<u8>>) -> Self {
         match &mut self.kind {
-            TlsClientConfigKind::Standard { alpn_protocols, .. } => {
-                *alpn_protocols = protocols;
+            TlsClientConfigKind::Standard(std_cfg) => {
+                std_cfg.alpn_protocols = protocols;
+                std_cfg.cached_config = std::sync::OnceLock::new();
             }
             TlsClientConfigKind::Custom { mutator_error, .. } => {
                 mutator_error.get_or_insert(
@@ -1438,6 +1452,13 @@ impl TlsClientConfig {
             }
         }
         self
+    }
+
+    /// Compiles (and caches) the underlying [`rustls::ClientConfig`] so callers
+    /// establishing many outbound TLS connections can reuse one compiled config
+    /// and preserve TLS session resumption via [`Self::from_rustls`].
+    pub fn build_rustls_config(&self) -> Result<Arc<rustls::ClientConfig>, ActorError> {
+        crate::remote::tls::build_tls_client_config(self)
     }
 
     /// Returns the explicit SNI / SAN override, if configured.
@@ -1450,7 +1471,7 @@ impl TlsClientConfig {
     #[inline]
     pub fn alpn_protocols(&self) -> &[Vec<u8>] {
         match &self.kind {
-            TlsClientConfigKind::Standard { alpn_protocols, .. } => alpn_protocols,
+            TlsClientConfigKind::Standard(std_cfg) => &std_cfg.alpn_protocols,
             TlsClientConfigKind::Custom { config, .. } => &config.alpn_protocols,
         }
     }

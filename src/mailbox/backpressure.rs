@@ -500,7 +500,7 @@ impl<'a> AsyncSpaceGuard<'a> {
         if self.slot.waiters.load(Ordering::Acquire) > 0 {
             std::sync::atomic::fence(Ordering::SeqCst);
             let (avail_frames, avail_bytes) = avail_space();
-            if avail_frames > 0 && avail_bytes > 0 {
+            if avail_frames > 0 {
                 self.slot.notify_bytes_released(avail_frames, avail_bytes);
             }
         }
@@ -561,9 +561,9 @@ impl<'a> AsyncSpaceGuard<'a> {
                 state.last_failed_gen.store(credit_gen, Ordering::Release);
             }
             let (max_frames, allow_smallest_wake) = match live_avail {
-                Some((0, _)) | Some((_, 0)) => {
-                    // Queue is currently full; stale credit cannot satisfy any
-                    // waiter — drop it without waking peers (`R02`).
+                Some((0, _)) => {
+                    // Queue has no free frame slots; stale credit cannot satisfy
+                    // any waiter (even 0-byte UDP datagrams) — drop it (`R02`).
                     return;
                 }
                 Some((avail_frames, avail_bytes)) => {
@@ -629,7 +629,7 @@ impl<'a> AsyncSpaceGuard<'a> {
                 // release generation; never bounce stale credit back (`R02`).
                 return true;
             }
-            if rem_frames == 0 || *rem_budget == 0 {
+            if rem_frames == 0 {
                 skipped_larger_peer = true;
                 return false;
             }
@@ -1047,7 +1047,7 @@ impl SpaceWaiterSlot {
     #[cold]
     #[inline(never)]
     fn notify_bytes_released_slow(&self, avail_frames: usize, avail_bytes: usize) {
-        if avail_frames == 0 || avail_bytes == 0 {
+        if avail_frames == 0 {
             return;
         }
         let Some(sig) = self.signal.get() else {
@@ -1079,7 +1079,7 @@ impl SpaceWaiterSlot {
                 let mut fallback_credited: Option<Arc<ByteWaiterState>> = None;
                 let mut skipped_larger_waiter = false;
                 arena.for_each(|w| {
-                    if rem_frames == 0 || rem_bytes == 0 {
+                    if rem_frames == 0 {
                         if w.credited_bytes.load(Ordering::Relaxed) == 0 {
                             skipped_larger_waiter = true;
                         }
@@ -1142,7 +1142,7 @@ impl SpaceWaiterSlot {
         }
 
         let blocking_w = sig.blocking_waiters.load(Ordering::Acquire);
-        if blocking_w > 0 && rem_frames > 0 && rem_bytes > 0 {
+        if blocking_w > 0 && rem_frames > 0 {
             let wake_blocking = {
                 let arena = sig
                     .blocking_byte_waiters
@@ -1155,7 +1155,7 @@ impl SpaceWaiterSlot {
                     let mut rf = rem_frames;
                     let mut rb = rem_bytes;
                     arena.for_each(|needed| {
-                        if rf == 0 || rb == 0 {
+                        if rf == 0 {
                             return false;
                         }
                         if needed <= rb {

@@ -28,9 +28,9 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use crate::actor::OneWayTarget;
 use crate::error::{ActorError, ErrorCode, SendError};
 use crate::io::{
-    AcceptId, BoundedIoWriteQueue, ConnId, DetachOnDrop, IoCloseReason, ReadControlHandle,
-    ReadPolicy, allocate_accept_id, allocate_conn_id, connect_tcp_host_happy_eyeballs,
-    extract_frame,
+    AcceptId, BoundedIoWriteQueue, CachePadded, ConnId, DetachOnDrop, IoCloseReason,
+    ReadControlHandle, ReadPolicy, allocate_accept_id, allocate_conn_id,
+    connect_tcp_host_happy_eyeballs, extract_frame,
 };
 use crate::request::anon_mail;
 use crate::runtime::ActorSystem;
@@ -41,6 +41,9 @@ const WRITER_FLUSH_BATCH: usize = 64;
 const WRITER_COALESCE_MAX_BYTES: usize = 64 * 1024;
 /// Maximum progressive read chunk per `read_buf` syscall (`64 KiB`).
 const PROGRESSIVE_READ_CHUNK: usize = 64 * 1024;
+/// Maximum `WriteAck` events drained per reader loop turn so saturated outbound
+/// writers with `ack_writes == true` cannot starve inbound socket reads (`IO-B7`).
+const MAX_ACK_DRAIN_BATCH: usize = 64;
 
 // ── Static-Dispatch Plain / TLS Stream Halves ────────────────────────────────
 
@@ -79,6 +82,21 @@ impl IoStream {
 }
 
 impl IoReadHalf {
+    /// Returns `true` for plain TCP so an idle connection can defer allocating
+    /// its initial `BytesMut` read buffer until the kernel signals readability (`IO-P5`).
+    #[inline]
+    fn can_defer_read_alloc(&self) -> bool {
+        matches!(self, Self::Plain(_))
+    }
+
+    async fn wait_readable(&self) -> io::Result<()> {
+        match self {
+            Self::Plain(r) => r.readable().await,
+            #[cfg(feature = "tls")]
+            Self::Tls(_) => Ok(()),
+        }
+    }
+
     async fn read_buf(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
         match self {
             Self::Plain(r) => r.read_buf(buf).await,
@@ -420,17 +438,18 @@ impl TcpAckQueue {
     }
 }
 
-pub(crate) struct TcpConnInner {
-    conn_id: ConnId,
-    local_addr: SocketAddr,
-    peer_addr: SocketAddr,
-    ack_writes: bool,
-    write_queue: BoundedIoWriteQueue<Bytes>,
+/// Writer-task hot atomics grouped on their own cache line to prevent false
+/// sharing with reader/handle lifecycle flags (`IO-P6`).
+struct WriterHotState {
     flush_requested: AtomicBool,
     has_pending_acks: AtomicBool,
-    ack_queue: Mutex<TcpAckQueue>,
-    ack_wake: Notify,
-    read_control: ReadControlHandle,
+    /// Monotonic counter bumped on every non-zero outbound socket write syscall
+    /// so `peer_eof` stall deadlines reset on forward progress (`GLM-BUG-22`).
+    write_progress_seq: std::sync::atomic::AtomicU64,
+}
+
+/// Reader/handle lifecycle atomics isolated on their own cache line (`IO-P6`).
+struct LifecycleHotState {
     /// Number of live user-held [`TcpWriterHandle`]s (including inside
     /// [`TcpConnHandle`]). Keeps the outbound half open after peer TCP `FIN`
     /// until the user finishes writing and drops all writer handles or calls
@@ -438,9 +457,6 @@ pub(crate) struct TcpConnInner {
     writer_handles: AtomicUsize,
     /// Set once the inbound reader observes a clean peer TCP `FIN` (`Eof`).
     peer_eof: AtomicBool,
-    /// Wakes `run_tcp_writer_loop` if `peer_eof` arrives while a write batch is
-    /// stalled on a zero-window socket so a 2s stall deadline arms (`R3-BUG-03`).
-    peer_eof_wake: Notify,
     /// Set once `run_tcp_writer_loop` exits (in `WriterExitCleanup::drop`) so
     /// `on_peer_eof` never closes `write_queue` while the writer is still
     /// flushing popped bytes or sending TCP FIN (`R2-BUG-03`).
@@ -449,9 +465,22 @@ pub(crate) struct TcpConnInner {
     /// the retired `write_queue` while `run_tcp_writer_loop` flushes final
     /// response bytes and sends TCP FIN (`GLM-BUG-21`).
     local_exit_draining: AtomicBool,
-    /// Monotonic counter bumped on every non-zero outbound socket write syscall
-    /// so `peer_eof` stall deadlines reset on forward progress (`GLM-BUG-22`).
-    write_progress_seq: std::sync::atomic::AtomicU64,
+}
+
+pub(crate) struct TcpConnInner {
+    conn_id: ConnId,
+    local_addr: SocketAddr,
+    peer_addr: SocketAddr,
+    ack_writes: bool,
+    write_queue: BoundedIoWriteQueue<Bytes>,
+    writer_hot: CachePadded<WriterHotState>,
+    lifecycle: CachePadded<LifecycleHotState>,
+    ack_queue: Mutex<TcpAckQueue>,
+    ack_wake: Notify,
+    read_control: ReadControlHandle,
+    /// Wakes `run_tcp_writer_loop` if `peer_eof` arrives while a write batch is
+    /// stalled on a zero-window socket so a 2s stall deadline arms (`R3-BUG-03`).
+    peer_eof_wake: Notify,
     /// Target actor termination hook owned by the connection rather than the
     /// reader task stack so writer half-close / zero-window stalls still close
     /// immediately if the target actor exits (`R2-BUG-03`).
@@ -513,7 +542,10 @@ impl TcpConnInner {
     /// closing `write_queue`, allowing `run_tcp_writer_loop` to flush any final
     /// response bytes queued right before `ctx.stop()` within `IO_SHUTDOWN_DRAIN_GRACE`.
     pub(crate) fn retire_writes_on_local_exit(&self) {
-        self.local_exit_draining.store(true, Ordering::Release);
+        self.lifecycle
+            .0
+            .local_exit_draining
+            .store(true, Ordering::Release);
         {
             let mut slot = self.close_reason.lock().unwrap_or_else(|p| p.into_inner());
             if slot.is_none() {
@@ -523,7 +555,7 @@ impl TcpConnInner {
         self.read_control.mark_closed();
         self.write_queue.retire_writes();
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.writer_exited.load(Ordering::Acquire) {
+        if self.lifecycle.0.writer_exited.load(Ordering::Acquire) {
             self.write_queue.close();
             self.detach_target_terminate();
         }
@@ -534,25 +566,31 @@ impl TcpConnInner {
         {
             let mut q = self.ack_queue.lock().unwrap_or_else(|p| p.into_inner());
             q.push(written, remaining);
-            self.has_pending_acks.store(true, Ordering::Release);
+            self.writer_hot
+                .0
+                .has_pending_acks
+                .store(true, Ordering::Release);
         }
         self.ack_wake.notify_one();
     }
 
     #[inline]
     fn has_pending_acks(&self) -> bool {
-        self.has_pending_acks.load(Ordering::Acquire)
+        self.writer_hot.0.has_pending_acks.load(Ordering::Acquire)
     }
 
     #[inline]
     fn pop_write_ack(&self) -> Option<(u64, u64)> {
-        if !self.has_pending_acks.load(Ordering::Acquire) {
+        if !self.writer_hot.0.has_pending_acks.load(Ordering::Acquire) {
             return None;
         }
         let mut q = self.ack_queue.lock().unwrap_or_else(|p| p.into_inner());
         let item = q.pop();
         if q.entries.is_empty() {
-            self.has_pending_acks.store(false, Ordering::Release);
+            self.writer_hot
+                .0
+                .has_pending_acks
+                .store(false, Ordering::Release);
         }
         item
     }
@@ -562,7 +600,7 @@ impl TcpConnInner {
         // Only mark `write_queue` fully closed once `run_tcp_writer_loop` has
         // actually finished flushing and sending TCP FIN (`writer_exited`).
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.writer_exited.load(Ordering::Acquire) {
+        if self.lifecycle.0.writer_exited.load(Ordering::Acquire) {
             self.write_queue.close();
             self.detach_target_terminate();
         }
@@ -582,10 +620,15 @@ impl TcpConnInner {
             }
         }
         self.read_control.mark_closed();
-        self.peer_eof.store(true, Ordering::Release);
-        self.peer_eof_wake.notify_waiters();
+        self.lifecycle.0.peer_eof.store(true, Ordering::Release);
+        // `IO-B1`: Dekker `SeqCst` fence MUST precede `notify_waiters()` (which
+        // only reads `Notify::state` when empty) so `run_tcp_writer_loop` cannot
+        // observe `peer_eof == false` after `eof_notified.enable()` while
+        // `notify_waiters()` misses the registered waiter.
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.writer_handles.load(Ordering::Acquire) == 0 || self.write_queue.is_writes_retired()
+        self.peer_eof_wake.notify_waiters();
+        if self.lifecycle.0.writer_handles.load(Ordering::Acquire) == 0
+            || self.write_queue.is_writes_retired()
         {
             self.retire_writes_if_peer_eof();
         }
@@ -608,7 +651,11 @@ pub struct TcpWriterHandle {
 impl Clone for TcpWriterHandle {
     #[inline]
     fn clone(&self) -> Self {
-        self.inner.writer_handles.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .lifecycle
+            .0
+            .writer_handles
+            .fetch_add(1, Ordering::Relaxed);
         Self {
             inner: Arc::clone(&self.inner),
         }
@@ -618,9 +665,16 @@ impl Clone for TcpWriterHandle {
 impl Drop for TcpWriterHandle {
     #[inline]
     fn drop(&mut self) {
-        if self.inner.writer_handles.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self
+            .inner
+            .lifecycle
+            .0
+            .writer_handles
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
             std::sync::atomic::fence(Ordering::SeqCst);
-            if self.inner.peer_eof.load(Ordering::Acquire) {
+            if self.inner.lifecycle.0.peer_eof.load(Ordering::Acquire) {
                 self.inner.retire_writes_if_peer_eof();
             }
         }
@@ -718,7 +772,11 @@ impl TcpWriterHandle {
         if self.inner.write_queue.is_closed() || self.inner.write_queue.is_writes_retired() {
             return Err(SendError::ProxyUnreachable);
         }
-        self.inner.flush_requested.store(true, Ordering::Release);
+        self.inner
+            .writer_hot
+            .0
+            .flush_requested
+            .store(true, Ordering::Release);
         self.inner.write_queue.wake_writer();
         Ok(())
     }
@@ -882,17 +940,21 @@ fn create_tcp_conn_parts(
             params.max_write_queue_frames,
             params.max_write_queue_bytes,
         ),
-        flush_requested: AtomicBool::new(false),
-        has_pending_acks: AtomicBool::new(false),
+        writer_hot: CachePadded(WriterHotState {
+            flush_requested: AtomicBool::new(false),
+            has_pending_acks: AtomicBool::new(false),
+            write_progress_seq: std::sync::atomic::AtomicU64::new(0),
+        }),
+        lifecycle: CachePadded(LifecycleHotState {
+            writer_handles: AtomicUsize::new(1),
+            peer_eof: AtomicBool::new(false),
+            writer_exited: AtomicBool::new(false),
+            local_exit_draining: AtomicBool::new(false),
+        }),
         ack_queue: Mutex::new(TcpAckQueue::new(params.max_write_queue_frames)),
         ack_wake: Notify::new(),
         read_control: read_control.clone(),
-        writer_handles: AtomicUsize::new(1),
-        peer_eof: AtomicBool::new(false),
         peer_eof_wake: Notify::new(),
-        writer_exited: AtomicBool::new(false),
-        local_exit_draining: AtomicBool::new(false),
-        write_progress_seq: std::sync::atomic::AtomicU64::new(0),
         target_detach: Mutex::new(None),
         close_reason: Mutex::new(None),
         close_wake: Notify::new(),
@@ -904,19 +966,18 @@ fn create_tcp_conn_parts(
     (inner, writer, read_control)
 }
 
-fn start_tcp_conn_pumps<S: TcpEventSink>(
+fn attach_and_spawn_tcp_writer<S: TcpEventSink>(
     system: &ActorSystem,
-    inner: Arc<TcpConnInner>,
+    inner: &Arc<TcpConnInner>,
     stream: IoStream,
-    read_buf_cap: usize,
-    sink: S,
+    sink: &S,
     server_close: Option<ServerCloseSignal>,
     permit_guard: Option<Arc<ConnectionGuard>>,
-) -> bool {
+) -> Option<IoReadHalf> {
     // Auto-close this connection immediately if the target actor terminates
     // while either reader or writer is active (including during half-close /
     // zero-window stalls, `R2-BUG-03`), and detach cleanly on terminal close.
-    let weak_inner = Arc::downgrade(&inner);
+    let weak_inner = Arc::downgrade(inner);
     let detach_guard = sink.attach_target_terminate(Box::new(move |reason| {
         if let Some(conn) = weak_inner.upgrade() {
             // This hook belongs to a per-connection target. An explicit
@@ -930,7 +991,7 @@ fn start_tcp_conn_pumps<S: TcpEventSink>(
                 reason,
                 crate::error::ExitReason::Normal | crate::error::ExitReason::Unreachable
             ) {
-                if !conn.peer_eof.load(Ordering::Acquire) {
+                if !conn.lifecycle.0.peer_eof.load(Ordering::Acquire) {
                     conn.retire_writes_on_local_exit();
                 }
             } else {
@@ -941,23 +1002,40 @@ fn start_tcp_conn_pumps<S: TcpEventSink>(
     inner.set_target_detach(detach_guard);
 
     let (read_half, write_half) = stream.into_split();
-    let writer_inner = Arc::clone(&inner);
-    let reader_inner = Arc::clone(&inner);
-    let writer_permit = permit_guard.clone();
-    let writer_server_close = server_close.clone();
-
     let writer_ok = system.spawn_io_task(run_tcp_writer_loop(
-        writer_inner,
+        Arc::clone(inner),
         write_half,
-        writer_server_close,
-        writer_permit,
+        server_close,
+        permit_guard,
     ));
     if !writer_ok {
         inner.close_with_reason(IoCloseReason::SystemShutdown);
-        return false;
+        return None;
     }
+    Some(read_half)
+}
+
+fn start_tcp_conn_pumps<S: TcpEventSink>(
+    system: &ActorSystem,
+    inner: Arc<TcpConnInner>,
+    stream: IoStream,
+    read_buf_cap: usize,
+    sink: S,
+    server_close: Option<ServerCloseSignal>,
+    permit_guard: Option<Arc<ConnectionGuard>>,
+) -> bool {
+    let Some(read_half) = attach_and_spawn_tcp_writer(
+        system,
+        &inner,
+        stream,
+        &sink,
+        server_close.clone(),
+        permit_guard.clone(),
+    ) else {
+        return false;
+    };
     let reader_ok = system.spawn_io_task(run_tcp_reader_loop(
-        reader_inner,
+        Arc::clone(&inner),
         read_half,
         read_buf_cap,
         sink,
@@ -969,6 +1047,39 @@ fn start_tcp_conn_pumps<S: TcpEventSink>(
         return false;
     }
     true
+}
+
+/// Spawns the writer pump and runs the reader loop directly inside the current
+/// `io_tasks`-tracked accepted-connection task (`IO-P2`), eliminating one Tokio
+/// task allocation and 3 global `io_tasks` mutex acquisitions per connection.
+async fn run_tcp_conn_pumps_inline<S: TcpEventSink>(
+    system: &ActorSystem,
+    inner: Arc<TcpConnInner>,
+    stream: IoStream,
+    read_buf_cap: usize,
+    sink: S,
+    server_close: Option<ServerCloseSignal>,
+    permit_guard: Option<Arc<ConnectionGuard>>,
+) {
+    let Some(read_half) = attach_and_spawn_tcp_writer(
+        system,
+        &inner,
+        stream,
+        &sink,
+        server_close.clone(),
+        permit_guard.clone(),
+    ) else {
+        return;
+    };
+    run_tcp_reader_loop(
+        inner,
+        read_half,
+        read_buf_cap,
+        sink,
+        server_close,
+        permit_guard,
+    )
+    .await;
 }
 
 pub(crate) fn spawn_tcp_connection_with_sink<S: TcpEventSink>(
@@ -1111,8 +1222,23 @@ async fn drain_tcp_writes_on_shutdown(
             if tokio::time::Instant::now() >= deadline {
                 return;
             }
-            tokio::task::yield_now().await;
-            continue;
+            let notified = inner.write_queue.writer_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _sleep_guard = inner.write_queue.mark_writer_sleeping();
+            if inner.write_queue.is_closed() {
+                return;
+            }
+            if !inner.write_queue.is_empty() || !inner.write_queue.has_active_enqueuers() {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                _ = server_close_wait.as_mut() => return,
+                _ = close_notified.as_mut() => return,
+                _ = tokio::time::sleep_until(deadline) => return,
+                _ = &mut notified => continue,
+            }
         }
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         if rem.is_zero() {
@@ -1128,7 +1254,7 @@ async fn drain_tcp_writes_on_shutdown(
                 batch,
                 coalesce_buf,
                 true,
-                &inner.write_progress_seq,
+                &inner.writer_hot.0.write_progress_seq,
             ),
         );
         let outcome = tokio::select! {
@@ -1164,14 +1290,185 @@ struct WriterExitCleanup {
 
 impl Drop for WriterExitCleanup {
     fn drop(&mut self) {
-        self.inner.writer_exited.store(true, Ordering::Release);
+        self.inner
+            .lifecycle
+            .0
+            .writer_exited
+            .store(true, Ordering::Release);
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.inner.peer_eof.load(Ordering::Acquire)
-            || self.inner.local_exit_draining.load(Ordering::Acquire)
+        if self.inner.lifecycle.0.peer_eof.load(Ordering::Acquire)
+            || self
+                .inner
+                .lifecycle
+                .0
+                .local_exit_draining
+                .load(Ordering::Acquire)
             || self.inner.write_queue.is_closed()
         {
             self.inner.write_queue.close();
             self.inner.detach_target_terminate();
+        }
+    }
+}
+
+/// Polls an outbound TCP/TLS write or flush future with a zero-`Notify`,
+/// zero-`SeqCst`, zero-`select!` single-poll fast path (`IO-P1`), falling back
+/// to full shutdown / server-close / graceful-retire / sliding stall-deadline
+/// preemption (`GLM-BUG-22`, `IO-B3`) only when the socket returns `Pending`.
+#[allow(clippy::too_many_arguments)]
+async fn poll_writer_io_with_guards<F>(
+    inner: &TcpConnInner,
+    io_fut: F,
+    shutdown_wait: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    shutdown_fired: &mut bool,
+    hard_shutdown_deadline: &mut Option<tokio::time::Instant>,
+    graceful_retire_fast: &Option<Arc<AtomicBool>>,
+    graceful_retire_wait: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    graceful_retire_fired: &mut bool,
+    server_close_wait: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    close_notified: &mut std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+) -> Option<io::Result<()>>
+where
+    F: std::future::Future<Output = io::Result<()>>,
+{
+    tokio::pin!(io_fut);
+    let fast_res = std::future::poll_fn(|cx| match io_fut.as_mut().poll(cx) {
+        std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+        std::task::Poll::Pending => std::task::Poll::Ready(None),
+    })
+    .await;
+    if let Some(res) = fast_res {
+        return Some(res);
+    }
+
+    let mut last_progress_seq = inner
+        .writer_hot
+        .0
+        .write_progress_seq
+        .load(Ordering::Acquire);
+    // Sliding stall deadline for graceful drain (`peer_eof`, `shutdown_write()`,
+    // `drop(TcpWriterHandle)`, or `local_exit_draining`): slides forward whenever
+    // `write_progress_seq` advances (`GLM-BUG-22`), while `hard_shutdown_deadline`
+    // strictly bounds `ActorSystem::shutdown()`.
+    let mut stall_deadline: Option<tokio::time::Instant> =
+        (inner.lifecycle.0.peer_eof.load(Ordering::Acquire)
+            || inner.write_queue.is_writes_retired())
+        .then(|| tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
+
+    loop {
+        let active_dl = match (*hard_shutdown_deadline, stall_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(dl) = active_dl {
+            tokio::select! {
+                biased;
+                _ = shutdown_wait.as_mut(), if !*shutdown_fired => {
+                    *shutdown_fired = true;
+                    inner.write_queue.retire_writes();
+                    let shut_dl = tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE;
+                    *hard_shutdown_deadline =
+                        Some(hard_shutdown_deadline.map_or(shut_dl, |d| d.min(shut_dl)));
+                }
+                _ = graceful_retire_wait.as_mut(), if !*graceful_retire_fired => {
+                    *graceful_retire_fired = true;
+                    inner.retire_writes_on_local_exit();
+                    if stall_deadline.is_none() {
+                        last_progress_seq =
+                            inner.writer_hot.0.write_progress_seq.load(Ordering::Acquire);
+                        stall_deadline =
+                            Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
+                    }
+                }
+                _ = server_close_wait.as_mut() => {
+                    inner.write_queue.close();
+                    return None;
+                }
+                _ = close_notified.as_mut() => return None,
+                _ = tokio::time::sleep_until(dl) => {
+                    if hard_shutdown_deadline.is_some_and(|sd| dl == sd) {
+                        inner.write_queue.close();
+                        return None;
+                    }
+                    // `GLM-BUG-22`: If outbound socket writes made forward
+                    // progress during the last 2s window after peer EOF or
+                    // graceful write retirement, slide the stall timer forward
+                    // instead of killing a healthy slow drain!
+                    let cur_seq = inner.writer_hot.0.write_progress_seq.load(Ordering::Acquire);
+                    if cur_seq != last_progress_seq {
+                        last_progress_seq = cur_seq;
+                        stall_deadline =
+                            Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
+                        continue;
+                    }
+                    inner.close_with_reason(IoCloseReason::IoError(
+                        "outbound write stalled after peer EOF or write retirement"
+                            .to_owned(),
+                    ));
+                    return None;
+                }
+                res = &mut io_fut => return Some(res),
+            }
+        } else {
+            let retire_notified = inner.write_queue.retire_notified();
+            let eof_notified = inner.peer_eof_wake.notified();
+            tokio::pin!(retire_notified);
+            tokio::pin!(eof_notified);
+            retire_notified.as_mut().enable();
+            eof_notified.as_mut().enable();
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if !*graceful_retire_fired && is_opt_server_closed(graceful_retire_fast) {
+                *graceful_retire_fired = true;
+                inner.retire_writes_on_local_exit();
+            }
+            if inner.write_queue.is_writes_retired()
+                || inner.lifecycle.0.peer_eof.load(Ordering::Acquire)
+            {
+                last_progress_seq = inner
+                    .writer_hot
+                    .0
+                    .write_progress_seq
+                    .load(Ordering::Acquire);
+                stall_deadline = Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
+                continue;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown_wait.as_mut(), if !*shutdown_fired => {
+                    *shutdown_fired = true;
+                    inner.write_queue.retire_writes();
+                    *hard_shutdown_deadline =
+                        Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
+                }
+                _ = graceful_retire_wait.as_mut(), if !*graceful_retire_fired => {
+                    *graceful_retire_fired = true;
+                    inner.retire_writes_on_local_exit();
+                    last_progress_seq =
+                        inner.writer_hot.0.write_progress_seq.load(Ordering::Acquire);
+                    stall_deadline =
+                        Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
+                }
+                _ = server_close_wait.as_mut() => {
+                    inner.write_queue.close();
+                    return None;
+                }
+                _ = close_notified.as_mut() => return None,
+                _ = &mut retire_notified => {
+                    last_progress_seq =
+                        inner.writer_hot.0.write_progress_seq.load(Ordering::Acquire);
+                    stall_deadline =
+                        Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
+                }
+                _ = &mut eof_notified => {
+                    last_progress_seq =
+                        inner.writer_hot.0.write_progress_seq.load(Ordering::Acquire);
+                    stall_deadline =
+                        Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
+                }
+                res = &mut io_fut => return Some(res),
+            }
         }
     }
 }
@@ -1185,7 +1482,9 @@ async fn run_tcp_writer_loop(
     let _exit_cleanup = WriterExitCleanup {
         inner: Arc::clone(&inner),
     };
-    let mut batch: Vec<Bytes> = Vec::with_capacity(WRITER_FLUSH_BATCH);
+    // Lazy batch vector (`IO-P5`): allocates 0 bytes on idle / read-only connections
+    // and reserves `WRITER_FLUSH_BATCH` slots on the first popped outbound frame.
+    let mut batch: Vec<Bytes> = Vec::new();
     let mut coalesce_buf: Vec<u8> = Vec::new();
     let shutdown_check = inner.system.shutdown_signal();
     let mut shutdown_sig = inner.system.shutdown_signal();
@@ -1233,18 +1532,26 @@ async fn run_tcp_writer_loop(
 
         batch.clear();
         let mut batch_bytes = 0usize;
-        while batch.len() < WRITER_FLUSH_BATCH {
-            let Some(chunk) = inner.write_queue.pop() else {
-                break;
-            };
-            batch_bytes += chunk.len();
-            batch.push(chunk);
-            if batch_bytes >= WRITER_COALESCE_MAX_BYTES {
-                break;
+        if let Some(first) = inner.write_queue.pop() {
+            if batch.capacity() < WRITER_FLUSH_BATCH {
+                batch.reserve(WRITER_FLUSH_BATCH);
+            }
+            batch_bytes += first.len();
+            batch.push(first);
+            while batch.len() < WRITER_FLUSH_BATCH && batch_bytes < WRITER_COALESCE_MAX_BYTES {
+                let Some(chunk) = inner.write_queue.pop() else {
+                    break;
+                };
+                batch_bytes += chunk.len();
+                batch.push(chunk);
             }
         }
 
-        let explicit_flush = inner.flush_requested.swap(false, Ordering::AcqRel);
+        let explicit_flush = inner
+            .writer_hot
+            .0
+            .flush_requested
+            .swap(false, Ordering::AcqRel);
 
         if !batch.is_empty() {
             if inner.write_queue.is_closed() || is_opt_server_closed(&server_closed_fast) {
@@ -1253,135 +1560,25 @@ async fn run_tcp_writer_loop(
                 return;
             }
 
-            let write_outcome = {
-                let mut last_progress_seq = inner.write_progress_seq.load(Ordering::Acquire);
-                let io_fut = write_coalesced_batch(
+            let write_outcome = poll_writer_io_with_guards(
+                &inner,
+                write_coalesced_batch(
                     &mut write_half,
                     &batch,
                     &mut coalesce_buf,
                     explicit_flush,
-                    &inner.write_progress_seq,
-                );
-                tokio::pin!(io_fut);
-
-                // Sliding stall deadline for graceful drain (`peer_eof`, `shutdown_write()`,
-                // `drop(TcpWriterHandle)`, or `local_exit_draining`): slides forward whenever
-                // `write_progress_seq` advances (`GLM-BUG-22`), while `hard_shutdown_deadline`
-                // strictly bounds `ActorSystem::shutdown()`.
-                let mut stall_deadline: Option<tokio::time::Instant> =
-                    (inner.peer_eof.load(Ordering::Acquire)
-                        || inner.write_queue.is_writes_retired())
-                    .then(|| tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
-                loop {
-                    let active_dl = match (hard_shutdown_deadline, stall_deadline) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    };
-                    if let Some(dl) = active_dl {
-                        tokio::select! {
-                            biased;
-                            _ = shutdown_wait.as_mut(), if !shutdown_fired => {
-                                shutdown_fired = true;
-                                inner.write_queue.retire_writes();
-                                let shut_dl = tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE;
-                                hard_shutdown_deadline =
-                                    Some(hard_shutdown_deadline.map_or(shut_dl, |d| d.min(shut_dl)));
-                            }
-                            _ = graceful_retire_wait.as_mut(), if !graceful_retire_fired => {
-                                graceful_retire_fired = true;
-                                inner.retire_writes_on_local_exit();
-                                if stall_deadline.is_none() {
-                                    last_progress_seq = inner.write_progress_seq.load(Ordering::Acquire);
-                                    stall_deadline =
-                                        Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
-                                }
-                            }
-                            _ = server_close_wait.as_mut() => {
-                                inner.write_queue.close();
-                                break None;
-                            }
-                            _ = close_notified.as_mut() => break None,
-                            _ = tokio::time::sleep_until(dl) => {
-                                if hard_shutdown_deadline.is_some_and(|sd| dl == sd) {
-                                    inner.write_queue.close();
-                                    break None;
-                                }
-                                // `GLM-BUG-22`: If outbound socket writes made forward
-                                // progress during the last 2s window after peer EOF or
-                                // graceful write retirement, slide the stall timer forward
-                                // instead of killing a healthy slow drain!
-                                let cur_seq = inner.write_progress_seq.load(Ordering::Acquire);
-                                if cur_seq != last_progress_seq {
-                                    last_progress_seq = cur_seq;
-                                    stall_deadline =
-                                        Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
-                                    continue;
-                                }
-                                inner.close_with_reason(IoCloseReason::IoError(
-                                    "outbound write stalled after peer EOF or write retirement"
-                                        .to_owned(),
-                                ));
-                                break None;
-                            }
-                            res = &mut io_fut => break Some(res),
-                        }
-                    } else {
-                        let retire_notified = inner.write_queue.retire_notified();
-                        let eof_notified = inner.peer_eof_wake.notified();
-                        tokio::pin!(retire_notified);
-                        tokio::pin!(eof_notified);
-                        retire_notified.as_mut().enable();
-                        eof_notified.as_mut().enable();
-                        std::sync::atomic::fence(Ordering::SeqCst);
-                        if !graceful_retire_fired && is_opt_server_closed(&graceful_retire_fast) {
-                            graceful_retire_fired = true;
-                            inner.retire_writes_on_local_exit();
-                        }
-                        if inner.write_queue.is_writes_retired()
-                            || inner.peer_eof.load(Ordering::Acquire)
-                        {
-                            last_progress_seq = inner.write_progress_seq.load(Ordering::Acquire);
-                            stall_deadline =
-                                Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
-                            continue;
-                        }
-                        tokio::select! {
-                            biased;
-                            _ = shutdown_wait.as_mut(), if !shutdown_fired => {
-                                shutdown_fired = true;
-                                inner.write_queue.retire_writes();
-                                hard_shutdown_deadline =
-                                    Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
-                            }
-                            _ = graceful_retire_wait.as_mut(), if !graceful_retire_fired => {
-                                graceful_retire_fired = true;
-                                inner.retire_writes_on_local_exit();
-                                last_progress_seq = inner.write_progress_seq.load(Ordering::Acquire);
-                                stall_deadline =
-                                    Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
-                            }
-                            _ = server_close_wait.as_mut() => {
-                                inner.write_queue.close();
-                                break None;
-                            }
-                            _ = close_notified.as_mut() => break None,
-                            _ = &mut retire_notified => {
-                                last_progress_seq = inner.write_progress_seq.load(Ordering::Acquire);
-                                stall_deadline =
-                                    Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
-                            }
-                            _ = &mut eof_notified => {
-                                last_progress_seq = inner.write_progress_seq.load(Ordering::Acquire);
-                                stall_deadline =
-                                    Some(tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE);
-                            }
-                            res = &mut io_fut => break Some(res),
-                        }
-                    }
-                }
-            };
+                    &inner.writer_hot.0.write_progress_seq,
+                ),
+                &mut shutdown_wait,
+                &mut shutdown_fired,
+                &mut hard_shutdown_deadline,
+                &graceful_retire_fast,
+                &mut graceful_retire_wait,
+                &mut graceful_retire_fired,
+                &mut server_close_wait,
+                &mut close_notified,
+            )
+            .await;
 
             let item_count = batch.len();
             batch.clear();
@@ -1417,45 +1614,24 @@ async fn run_tcp_writer_loop(
                 return;
             }
             let flush_outcome = if write_half.needs_flush() {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_wait.as_mut(), if !shutdown_fired => {
-                        shutdown_fired = true;
-                        None
-                    }
-                    _ = server_close_wait.as_mut() => {
-                        inner.write_queue.close();
-                        None
-                    }
-                    _ = close_notified.as_mut() => None,
-                    res = write_half.flush() => Some(res),
-                }
+                poll_writer_io_with_guards(
+                    &inner,
+                    write_half.flush(),
+                    &mut shutdown_wait,
+                    &mut shutdown_fired,
+                    &mut hard_shutdown_deadline,
+                    &graceful_retire_fast,
+                    &mut graceful_retire_wait,
+                    &mut graceful_retire_fired,
+                    &mut server_close_wait,
+                    &mut close_notified,
+                )
+                .await
             } else {
                 Some(Ok(()))
             };
             match flush_outcome {
-                None => {
-                    if (shutdown_fired || shutdown_check.is_triggered())
-                        && !inner.write_queue.is_closed()
-                        && !is_opt_server_closed(&server_closed_fast)
-                    {
-                        let dl = hard_shutdown_deadline.unwrap_or_else(|| {
-                            tokio::time::Instant::now() + IO_SHUTDOWN_DRAIN_GRACE
-                        });
-                        drain_tcp_writes_on_shutdown(
-                            &inner,
-                            &mut write_half,
-                            &mut batch,
-                            &mut coalesce_buf,
-                            dl,
-                            &mut server_close_wait,
-                            &mut close_notified,
-                        )
-                        .await;
-                        inner.write_queue.close();
-                    }
-                    return;
-                }
+                None => return,
                 Some(Err(err)) => {
                     inner.close_with_reason(IoCloseReason::IoError(err.to_string()));
                     return;
@@ -1505,13 +1681,16 @@ async fn run_tcp_writer_loop(
             )
             .await;
             // Only mark the connection fully closed when the read half has
-            // already closed (e.g. peer EOF); a local half-close (`shutdown_write`)
-            // MUST leave the reader open!
-            if inner
-                .close_reason
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_some()
+            // already closed (e.g. peer EOF) OR `SystemShutdown` interrupted
+            // graceful write shutdown (`IO-B6`); a local half-close
+            // (`shutdown_write`) MUST leave the reader open!
+            if shutdown_fired
+                || shutdown_check.is_triggered()
+                || inner
+                    .close_reason
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some()
             {
                 inner.write_queue.close();
             }
@@ -1521,12 +1700,13 @@ async fn run_tcp_writer_loop(
         let notified = inner.write_queue.writer_notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        let _sleep_guard = inner.write_queue.mark_writer_sleeping();
         std::sync::atomic::fence(Ordering::SeqCst);
 
         if inner.write_queue.is_closed()
             || is_opt_server_closed(&server_closed_fast)
             || (!graceful_retire_fired && is_opt_server_closed(&graceful_retire_fast))
-            || inner.flush_requested.load(Ordering::Acquire)
+            || inner.writer_hot.0.flush_requested.load(Ordering::Acquire)
             || shutdown_fired
             || shutdown_check.is_triggered()
         {
@@ -1700,7 +1880,11 @@ async fn drain_write_acks<S: TcpEventSink>(
     if !inner.ack_writes || !inner.has_pending_acks() {
         return Ok(());
     }
-    while let Some((written, remaining)) = inner.pop_write_ack() {
+    let mut drained = 0usize;
+    while drained < MAX_ACK_DRAIN_BATCH
+        && let Some((written, remaining)) = inner.pop_write_ack()
+    {
+        drained += 1;
         let ev = TcpConnEvent::WriteAck {
             conn_id: inner.conn_id,
             written,
@@ -1731,7 +1915,9 @@ async fn run_tcp_reader_loop<S: TcpEventSink>(
 ) {
     let conn_id = inner.conn_id;
     let shrink_threshold = read_buf_cap.saturating_mul(4).max(256 * 1024);
-    let mut buf = BytesMut::with_capacity(read_buf_cap);
+    // Lazy read buffer (`IO-P5`): allocates 0 bytes on idle or halted plain-TCP
+    // connections until the kernel first signals readability.
+    let mut buf = BytesMut::new();
     let shutdown_check = inner.system.shutdown_signal();
     let mut shutdown_sig = inner.system.shutdown_signal();
     let mut shutdown_wait = std::pin::pin!(shutdown_sig.wait());
@@ -1747,6 +1933,7 @@ async fn run_tcp_reader_loop<S: TcpEventSink>(
     let mut close_notified = std::pin::pin!(inner.close_wake.notified());
     close_notified.as_mut().enable();
     let mut consecutive_frames = 0usize;
+    let mut consecutive_reads = 0usize;
 
     // Local cached ReadControlHandle snapshot refreshed ONLY when `state_ver`
     // changes (0 mutex acquisitions per frame in default `Continuous` mode!).
@@ -1901,9 +2088,74 @@ async fn run_tcp_reader_loop<S: TcpEventSink>(
             }
         }
 
-        // 4. Need more bytes from the socket. Reserve bounded progressive chunk
-        //    (never pre-allocating untrusted `LengthPrefixed` sizes upfront!).
+        // 4. Need more bytes from the socket. Defer initial `BytesMut` allocation
+        //    on idle plain-TCP connections until readability (`IO-P5`), then
+        //    attempt a zero-`Notify`, zero-`SeqCst`, zero-`select!` single-poll
+        //    read fast path (`IO-P1`) before registering wakeup guards.
         consecutive_frames = 0;
+        if buf.capacity() == 0 && read_half.can_defer_read_alloc() {
+            let mut ready_fut = std::pin::pin!(read_half.wait_readable());
+            let fast_ready = std::future::poll_fn(|cx| match ready_fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+                std::task::Poll::Pending => std::task::Poll::Ready(None),
+            })
+            .await;
+            let ready_res = match fast_ready {
+                Some(res) => res,
+                None => {
+                    consecutive_reads = 0;
+                    let ctrl_notified = inner.read_control.notified();
+                    let ack_notified = inner.ack_wake.notified();
+                    tokio::pin!(ctrl_notified);
+                    tokio::pin!(ack_notified);
+                    ctrl_notified.as_mut().enable();
+                    if inner.ack_writes {
+                        ack_notified.as_mut().enable();
+                    }
+                    std::sync::atomic::fence(Ordering::SeqCst);
+
+                    if inner.read_control.version() != ctrl_ver {
+                        (ctrl_closed, ctrl_halted, ctrl_policy, ctrl_ver) =
+                            inner.read_control.snapshot();
+                        if ctrl_closed || inner.write_queue.is_closed() {
+                            break 'io inner.take_close_reason_or(IoCloseReason::LocalClosed);
+                        }
+                        continue 'io;
+                    }
+                    if inner.write_queue.is_closed() || is_opt_server_closed(&server_closed_fast) {
+                        break 'io inner.take_close_reason_or(IoCloseReason::LocalClosed);
+                    }
+                    if is_opt_server_closed(&graceful_retire_fast) {
+                        inner.retire_writes_on_local_exit();
+                        break 'io IoCloseReason::LocalClosed;
+                    }
+                    if inner.ack_writes && inner.has_pending_acks() {
+                        continue 'io;
+                    }
+
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_wait.as_mut() => break 'io IoCloseReason::SystemShutdown,
+                        _ = server_close_wait.as_mut() => break 'io IoCloseReason::LocalClosed,
+                        _ = graceful_retire_wait.as_mut() => {
+                            inner.retire_writes_on_local_exit();
+                            break 'io IoCloseReason::LocalClosed;
+                        }
+                        _ = close_notified.as_mut() => {
+                            break 'io inner.take_close_reason_or(IoCloseReason::LocalClosed);
+                        }
+                        _ = &mut ack_notified, if inner.ack_writes => continue 'io,
+                        _ = &mut ctrl_notified => continue 'io,
+                        res = &mut ready_fut => res,
+                    }
+                }
+            };
+            if let Err(err) = ready_res {
+                break 'io IoCloseReason::IoError(err.to_string());
+            }
+            buf.reserve(read_buf_cap);
+        }
+
         let chunk = read_buf_cap.clamp(1, PROGRESSIVE_READ_CHUNK);
         if buf.len() <= 1024 && buf.capacity() > shrink_threshold {
             let mut fresh = BytesMut::with_capacity(read_buf_cap.max(buf.len()));
@@ -1915,72 +2167,96 @@ async fn run_tcp_reader_loop<S: TcpEventSink>(
             buf.reserve(chunk);
         }
 
-        let ctrl_notified = inner.read_control.notified();
-        let ack_notified = inner.ack_wake.notified();
-        tokio::pin!(ctrl_notified);
-        tokio::pin!(ack_notified);
-        ctrl_notified.as_mut().enable();
-        if inner.ack_writes {
-            ack_notified.as_mut().enable();
-        }
-        std::sync::atomic::fence(Ordering::SeqCst);
+        let read_res = {
+            let mut read_fut = std::pin::pin!(read_half.read_buf(&mut buf));
+            let fast_read = std::future::poll_fn(|cx| match read_fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
+                std::task::Poll::Pending => std::task::Poll::Ready(None),
+            })
+            .await;
 
-        if inner.read_control.version() != ctrl_ver {
-            (ctrl_closed, ctrl_halted, ctrl_policy, ctrl_ver) = inner.read_control.snapshot();
-            if ctrl_closed || inner.write_queue.is_closed() {
-                break 'io inner.take_close_reason_or(IoCloseReason::LocalClosed);
-            }
-            continue 'io;
-        }
-        if inner.write_queue.is_closed() || is_opt_server_closed(&server_closed_fast) {
-            break 'io inner.take_close_reason_or(IoCloseReason::LocalClosed);
-        }
-        if is_opt_server_closed(&graceful_retire_fast) {
-            inner.retire_writes_on_local_exit();
-            break 'io IoCloseReason::LocalClosed;
-        }
-        if inner.ack_writes && inner.has_pending_acks() {
-            continue 'io;
-        }
-
-        tokio::select! {
-            biased;
-            _ = shutdown_wait.as_mut() => break 'io IoCloseReason::SystemShutdown,
-            _ = server_close_wait.as_mut() => break 'io IoCloseReason::LocalClosed,
-            _ = graceful_retire_wait.as_mut() => {
-                inner.retire_writes_on_local_exit();
-                break 'io IoCloseReason::LocalClosed;
-            }
-            _ = close_notified.as_mut() => {
-                break 'io inner.take_close_reason_or(IoCloseReason::LocalClosed);
-            }
-            _ = &mut ack_notified, if inner.ack_writes => continue 'io,
-            _ = &mut ctrl_notified => continue 'io,
-            read_res = read_half.read_buf(&mut buf) => {
-                match read_res {
-                    Ok(0) => {
-                        // A peer EOF with partial buffered bytes under a framed
-                        // ReadPolicy (`Exactly`/`AtLeast`/`LengthPrefixed`) is a
-                        // truncated frame error, NOT a clean EOF (`V02-M28`).
-                        if !buf.is_empty()
-                            && matches!(
-                                ctrl_policy,
-                                ReadPolicy::Exactly(_)
-                                    | ReadPolicy::AtLeast(_)
-                                    | ReadPolicy::LengthPrefixed { .. }
-                            )
-                        {
-                            break 'io IoCloseReason::IoError(format!(
-                                "unexpected EOF with {} trailing incomplete byte(s) under {ctrl_policy:?}",
-                                buf.len()
-                            ));
-                        }
-                        break 'io IoCloseReason::Eof;
+            match fast_read {
+                Some(res) => {
+                    consecutive_reads += 1;
+                    res
+                }
+                None => {
+                    consecutive_reads = 0;
+                    let ctrl_notified = inner.read_control.notified();
+                    let ack_notified = inner.ack_wake.notified();
+                    tokio::pin!(ctrl_notified);
+                    tokio::pin!(ack_notified);
+                    ctrl_notified.as_mut().enable();
+                    if inner.ack_writes {
+                        ack_notified.as_mut().enable();
                     }
-                    Ok(_) => {}
-                    Err(err) => break 'io IoCloseReason::IoError(err.to_string()),
+                    std::sync::atomic::fence(Ordering::SeqCst);
+
+                    if inner.read_control.version() != ctrl_ver {
+                        (ctrl_closed, ctrl_halted, ctrl_policy, ctrl_ver) =
+                            inner.read_control.snapshot();
+                        if ctrl_closed || inner.write_queue.is_closed() {
+                            break 'io inner.take_close_reason_or(IoCloseReason::LocalClosed);
+                        }
+                        continue 'io;
+                    }
+                    if inner.write_queue.is_closed() || is_opt_server_closed(&server_closed_fast) {
+                        break 'io inner.take_close_reason_or(IoCloseReason::LocalClosed);
+                    }
+                    if is_opt_server_closed(&graceful_retire_fast) {
+                        inner.retire_writes_on_local_exit();
+                        break 'io IoCloseReason::LocalClosed;
+                    }
+                    if inner.ack_writes && inner.has_pending_acks() {
+                        continue 'io;
+                    }
+
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_wait.as_mut() => break 'io IoCloseReason::SystemShutdown,
+                        _ = server_close_wait.as_mut() => break 'io IoCloseReason::LocalClosed,
+                        _ = graceful_retire_wait.as_mut() => {
+                            inner.retire_writes_on_local_exit();
+                            break 'io IoCloseReason::LocalClosed;
+                        }
+                        _ = close_notified.as_mut() => {
+                            break 'io inner.take_close_reason_or(IoCloseReason::LocalClosed);
+                        }
+                        _ = &mut ack_notified, if inner.ack_writes => continue 'io,
+                        _ = &mut ctrl_notified => continue 'io,
+                        res = &mut read_fut => res,
+                    }
                 }
             }
+        };
+
+        match read_res {
+            Ok(0) => {
+                // A peer EOF with partial buffered bytes under a framed
+                // ReadPolicy (`Exactly`/`AtLeast`/`LengthPrefixed`) is a
+                // truncated frame error, NOT a clean EOF (`V02-M28`).
+                if !buf.is_empty()
+                    && matches!(
+                        ctrl_policy,
+                        ReadPolicy::Exactly(_)
+                            | ReadPolicy::AtLeast(_)
+                            | ReadPolicy::LengthPrefixed { .. }
+                    )
+                {
+                    break 'io IoCloseReason::IoError(format!(
+                        "unexpected EOF with {} trailing incomplete byte(s) under {ctrl_policy:?}",
+                        buf.len()
+                    ));
+                }
+                break 'io IoCloseReason::Eof;
+            }
+            Ok(_) => {
+                if consecutive_reads >= 64 {
+                    consecutive_reads = 0;
+                    tokio::task::yield_now().await;
+                }
+            }
+            Err(err) => break 'io IoCloseReason::IoError(err.to_string()),
         }
     };
 
@@ -1992,7 +2268,13 @@ async fn run_tcp_reader_loop<S: TcpEventSink>(
     match terminal_reason {
         IoCloseReason::Eof => inner.on_peer_eof(),
         IoCloseReason::SystemShutdown => inner.retire_writes_on_system_shutdown(),
-        IoCloseReason::LocalClosed if inner.local_exit_draining.load(Ordering::Acquire) => {
+        IoCloseReason::LocalClosed
+            if inner
+                .lifecycle
+                .0
+                .local_exit_draining
+                .load(Ordering::Acquire) =>
+        {
             inner.retire_writes_on_local_exit();
         }
         ref other => inner.close_with_reason(other.clone()),
@@ -2593,6 +2875,7 @@ async fn finish_accepted_stream(
     tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
     tls_timeout: Duration,
     server_close_rx: &mut watch::Receiver<bool>,
+    graceful_retire_rx: Option<&mut watch::Receiver<bool>>,
     shutdown_sig: &mut crate::ShutdownSignal,
 ) -> Option<IoStream> {
     let Some(acceptor) = tls_acceptor else {
@@ -2602,6 +2885,7 @@ async fn finish_accepted_stream(
         biased;
         _ = shutdown_sig.wait() => return None,
         _ = server_close_rx.wait_for(|&c| c) => return None,
+        _ = wait_opt_watch_true(graceful_retire_rx) => return None,
         hs = tokio::time::timeout(tls_timeout, acceptor.accept(tcp)) => hs,
     };
     match res {
@@ -2764,7 +3048,7 @@ impl TcpServer {
                 let map_conn = Arc::clone(&map_event);
                 let mut conn_close_rx = close_tx.subscribe();
                 let conn_closed_fast = Arc::clone(&closed_fast);
-                let conn_graceful_retire_rx = acceptor_stop_tx.subscribe();
+                let mut conn_graceful_retire_rx = acceptor_stop_tx.subscribe();
                 let conn_graceful_retire_fast = Arc::clone(&acceptor_stop_fast);
                 #[cfg(feature = "tls")]
                 let acceptor_conn = tls_acceptor.clone();
@@ -2780,6 +3064,7 @@ impl TcpServer {
                         acceptor_conn,
                         tls_timeout,
                         &mut conn_close_rx,
+                        Some(&mut conn_graceful_retire_rx),
                         &mut conn_shutdown,
                     )
                     .await
@@ -2791,6 +3076,13 @@ impl TcpServer {
                     let Some(io_stream) = finish_accepted_stream(tcp_stream).await else {
                         return;
                     };
+
+                    if conn_closed_fast.load(Ordering::Acquire)
+                        || conn_graceful_retire_fast.load(Ordering::Acquire)
+                        || sys_conn.is_shutting_down()
+                    {
+                        return;
+                    }
 
                     let (conn_inner, writer, read_control) = create_tcp_conn_parts(
                         &sys_conn,
@@ -2814,6 +3106,7 @@ impl TcpServer {
                         biased;
                         _ = conn_sd.wait() => false,
                         _ = conn_close_rx.wait_for(|&c| c) => false,
+                        _ = wait_opt_watch_true(Some(&mut conn_graceful_retire_rx)) => false,
                         res = anon_mail(new_conn_msg).send_async(&*broker_conn) => res.is_ok(),
                     };
                     if !delivered {
@@ -2826,7 +3119,7 @@ impl TcpServer {
                         map_event: map_conn,
                         _marker: std::marker::PhantomData,
                     };
-                    start_tcp_conn_pumps(
+                    run_tcp_conn_pumps_inline(
                         &sys_conn,
                         conn_inner,
                         io_stream,
@@ -2839,7 +3132,8 @@ impl TcpServer {
                             graceful_retire_rx: Some(conn_graceful_retire_rx),
                         }),
                         Some(guard_arc),
-                    );
+                    )
+                    .await;
                 });
             };
 
@@ -3000,6 +3294,7 @@ impl TcpServer {
                         acceptor_conn,
                         tls_timeout,
                         &mut conn_close_rx,
+                        None,
                         &mut conn_shutdown,
                     )
                     .await
@@ -3041,7 +3336,7 @@ impl TcpServer {
                         map_event,
                         _marker: std::marker::PhantomData,
                     };
-                    start_tcp_conn_pumps(
+                    run_tcp_conn_pumps_inline(
                         &sys_conn,
                         conn_inner,
                         io_stream,
@@ -3054,7 +3349,8 @@ impl TcpServer {
                             graceful_retire_rx: None,
                         }),
                         Some(guard_arc),
-                    );
+                    )
+                    .await;
                 });
             }
 

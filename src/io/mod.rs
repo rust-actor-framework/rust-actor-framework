@@ -19,7 +19,7 @@ pub mod udp;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -612,12 +612,12 @@ impl Drop for DetachOnDrop {
 // ── Shared Lock-Free Bounded Outbound IO Queue (TCP & UDP) ───────────────────
 
 #[allow(clippy::large_enum_variant)]
-enum BoundedQueueInner<T> {
+enum BoundedQueueStorage<T> {
     Ring(BoundedMpmcRing<T>),
     Unbounded(Box<ConcurrentQueue<T>>),
 }
 
-impl<T> BoundedQueueInner<T> {
+impl<T> BoundedQueueStorage<T> {
     fn new(max_items: usize) -> Self {
         if max_items <= MAX_RING_IO_WRITE_QUEUE_ITEMS {
             Self::Ring(BoundedMpmcRing::with_capacity(max_items))
@@ -667,35 +667,121 @@ impl<T> BoundedQueueInner<T> {
     }
 }
 
+/// Lazily initialized queue storage (`IO-P5`): allocates 0 bytes on idle or
+/// read-only connections and constructs the backing [`BoundedMpmcRing`] (or
+/// chunked `ConcurrentQueue`) on the first outbound write.
+struct LazyBoundedQueue<T> {
+    max_items: usize,
+    storage: OnceLock<BoundedQueueStorage<T>>,
+}
+
+impl<T> LazyBoundedQueue<T> {
+    #[inline]
+    fn new(max_items: usize) -> Self {
+        Self {
+            max_items,
+            storage: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn get_or_init_checked(&self, is_closed: impl Fn() -> bool) -> Option<&BoundedQueueStorage<T>> {
+        if let Some(s) = self.storage.get() {
+            return Some(s);
+        }
+        self.init_cold(is_closed)
+    }
+
+    #[cold]
+    fn init_cold(&self, is_closed: impl Fn() -> bool) -> Option<&BoundedQueueStorage<T>> {
+        if is_closed() {
+            return None;
+        }
+        let s = self
+            .storage
+            .get_or_init(|| BoundedQueueStorage::new(self.max_items));
+        // Pairs with `BoundedIoWriteQueue::close()`'s `IO_CLOSED_BIT` + `SeqCst`
+        // fence before `close_if_initialized()` so a ring initialized concurrently
+        // with `close()` is always sealed immediately.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if is_closed() {
+            s.close();
+            return None;
+        }
+        Some(s)
+    }
+
+    #[inline]
+    fn try_pop(&self) -> Option<T> {
+        self.storage.get()?.try_pop()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.storage.get().is_none_or(BoundedQueueStorage::is_empty)
+    }
+
+    #[inline]
+    fn close_if_initialized(&self) {
+        if let Some(s) = self.storage.get() {
+            s.close();
+        }
+    }
+}
+
 const IO_RETIRED_BIT: usize = 1usize << (usize::BITS - 1);
 const IO_CLOSED_BIT: usize = 1usize << (usize::BITS - 2);
-const IO_ENQUEUERS_MASK: usize = !(IO_RETIRED_BIT | IO_CLOSED_BIT);
+/// Set by the sole writer task ONLY while armed to sleep on `writer_wake` (`IO-P3`),
+/// allowing `IoEnqueueGuard::drop` to skip `writer_wake.notify_one()` on hot
+/// pipelined writes with zero extra atomic RMWs and strict `AcqRel` linearizability.
+const IO_WRITER_SLEEPING_BIT: usize = 1usize << (usize::BITS - 3);
+const IO_ENQUEUERS_MASK: usize = !(IO_RETIRED_BIT | IO_CLOSED_BIT | IO_WRITER_SLEEPING_BIT);
 
 #[repr(align(64))]
-struct CachePadded<T>(T);
+pub(crate) struct CachePadded<T>(pub(crate) T);
 
 /// Lock-free bounded outbound queue enforcing both item count (`max_items`)
 /// and total byte budget (`max_bytes`) with zero-overhead backpressure wakeup
 /// via [`SpaceWaiterSlot`]. Reused by both `TcpWriterHandle` and `UdpHandle`.
 ///
-/// Packs `IO_RETIRED_BIT`, `IO_CLOSED_BIT`, and `active_enqueuers` into a single
-/// cache-line-padded atomic word so `try_push_or_return` linearizes atomically
-/// against `retire_writes()` / `close()` with zero Dekker gap and zero `SeqCst`
+/// Packs `IO_RETIRED_BIT`, `IO_CLOSED_BIT`, `IO_WRITER_SLEEPING_BIT`, and
+/// `active_enqueuers` into a single cache-line-padded atomic word so
+/// `try_push_or_return` linearizes atomically against `retire_writes()`,
+/// `close()`, and writer sleep arming with zero Dekker gap and zero `SeqCst`
 /// fences on the enqueue hot path.
 pub(crate) struct BoundedIoWriteQueue<T> {
     max_items: usize,
     max_bytes: usize,
-    /// Single atomic word packing `IO_RETIRED_BIT | IO_CLOSED_BIT | active_enqueuers`.
+    /// Single atomic word packing `IO_RETIRED_BIT | IO_CLOSED_BIT | IO_WRITER_SLEEPING_BIT | active_enqueuers`.
     lifecycle_and_enq: CachePadded<AtomicUsize>,
     queued_items: CachePadded<AtomicUsize>,
     queued_bytes: CachePadded<AtomicUsize>,
-    queue: BoundedQueueInner<T>,
+    queue: LazyBoundedQueue<T>,
     writer_wake: Notify,
     retire_wake: Notify,
     space_waiters: SpaceWaiterSlot,
 }
 
-struct IoEnqueueGuard<'a, T>(&'a BoundedIoWriteQueue<T>);
+/// RAII sleep-arming guard for the sole writer loop (`IO-P3`).
+///
+/// While alive, `IO_WRITER_SLEEPING_BIT` is set in `lifecycle_and_enq`; dropping
+/// the guard clears the bit before the writer resumes popping.
+pub(crate) struct WriterSleepGuard<'a, T>(&'a BoundedIoWriteQueue<T>);
+
+impl<T> Drop for WriterSleepGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0
+            .lifecycle_and_enq
+            .0
+            .fetch_and(!IO_WRITER_SLEEPING_BIT, Ordering::Release);
+    }
+}
+
+struct IoEnqueueGuard<'a, T> {
+    queue: &'a BoundedIoWriteQueue<T>,
+    pushed: bool,
+}
 
 impl<'a, T> IoEnqueueGuard<'a, T> {
     /// Atomically enters an enqueue section ONLY if neither `IO_RETIRED_BIT`
@@ -713,20 +799,34 @@ impl<'a, T> IoEnqueueGuard<'a, T> {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Some(Self(q)),
+                Ok(_) => {
+                    return Some(Self {
+                        queue: q,
+                        pushed: false,
+                    });
+                }
                 Err(actual) => cur = actual,
             }
         }
+    }
+
+    #[inline]
+    fn mark_pushed(&mut self) {
+        self.pushed = true;
     }
 }
 
 impl<T> Drop for IoEnqueueGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        let prev = self.0.lifecycle_and_enq.0.fetch_sub(1, Ordering::AcqRel);
-        if (prev & IO_ENQUEUERS_MASK) == 1 && (prev & IO_RETIRED_BIT) != 0 {
-            std::sync::atomic::fence(Ordering::SeqCst);
-            self.0.writer_wake.notify_one();
+        let prev = self
+            .queue
+            .lifecycle_and_enq
+            .0
+            .fetch_sub(1, Ordering::AcqRel);
+        let last_retired = (prev & IO_ENQUEUERS_MASK) == 1 && (prev & IO_RETIRED_BIT) != 0;
+        if (self.pushed || last_retired) && (prev & IO_WRITER_SLEEPING_BIT) != 0 {
+            self.queue.writer_wake.notify_one();
         }
     }
 }
@@ -739,11 +839,17 @@ impl<T> BoundedIoWriteQueue<T> {
             lifecycle_and_enq: CachePadded(AtomicUsize::new(0)),
             queued_items: CachePadded(AtomicUsize::new(0)),
             queued_bytes: CachePadded(AtomicUsize::new(0)),
-            queue: BoundedQueueInner::new(max_items),
+            queue: LazyBoundedQueue::new(max_items),
             writer_wake: Notify::new(),
             retire_wake: Notify::new(),
             space_waiters: SpaceWaiterSlot::new(),
         }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_storage_allocated(&self) -> bool {
+        self.queue.storage.get().is_some()
     }
 
     #[allow(dead_code)]
@@ -787,6 +893,17 @@ impl<T> BoundedIoWriteQueue<T> {
         self.writer_wake.notified()
     }
 
+    /// Marks the writer task as armed to sleep on `writer_wake` (`IO-P3`) after
+    /// `notified.enable()` has already run, returning an RAII guard that clears
+    /// `IO_WRITER_SLEEPING_BIT` on drop.
+    #[inline]
+    pub(crate) fn mark_writer_sleeping(&self) -> WriterSleepGuard<'_, T> {
+        self.lifecycle_and_enq
+            .0
+            .fetch_or(IO_WRITER_SLEEPING_BIT, Ordering::AcqRel);
+        WriterSleepGuard(self)
+    }
+
     #[inline]
     pub(crate) fn retire_notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.retire_wake.notified()
@@ -802,7 +919,7 @@ impl<T> BoundedIoWriteQueue<T> {
         item: T,
         byte_len: usize,
     ) -> Result<(), (SendError, T)> {
-        let Some(_enq) = IoEnqueueGuard::try_enter(self) else {
+        let Some(mut enq) = IoEnqueueGuard::try_enter(self) else {
             return Err((SendError::ProxyUnreachable, item));
         };
         // Pre-check single-item oversize AND current byte pressure BEFORE reserving
@@ -856,6 +973,14 @@ impl<T> BoundedIoWriteQueue<T> {
             }
         }
 
+        let Some(storage) = self.queue.get_or_init_checked(|| self.is_closed()) else {
+            self.queued_items.0.fetch_sub(1, Ordering::Release);
+            self.queued_bytes.0.fetch_sub(byte_len, Ordering::Release);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            self.space_waiters.notify_closed();
+            return Err((SendError::ProxyUnreachable, item));
+        };
+
         if self.is_closed() {
             self.queued_items.0.fetch_sub(1, Ordering::Release);
             self.queued_bytes.0.fetch_sub(byte_len, Ordering::Release);
@@ -864,14 +989,14 @@ impl<T> BoundedIoWriteQueue<T> {
             return Err((SendError::ProxyUnreachable, item));
         }
 
-        if let Err((err, returned)) = self.queue.try_push(item) {
+        if let Err((err, returned)) = storage.try_push(item) {
             self.queued_items.0.fetch_sub(1, Ordering::Release);
             self.queued_bytes.0.fetch_sub(byte_len, Ordering::Release);
             std::sync::atomic::fence(Ordering::SeqCst);
             self.notify_current_space();
             return Err((err, returned));
         }
-        self.writer_wake.notify_one();
+        enq.mark_pushed();
         Ok(())
     }
 
@@ -1030,8 +1155,8 @@ impl<T> BoundedIoWriteQueue<T> {
             .0
             .fetch_or(IO_RETIRED_BIT | IO_CLOSED_BIT, Ordering::AcqRel);
         if (prev & IO_CLOSED_BIT) == 0 {
-            self.queue.close();
             std::sync::atomic::fence(Ordering::SeqCst);
+            self.queue.close_if_initialized();
             self.space_waiters.notify_closed();
             self.retire_wake.notify_waiters();
             self.writer_wake.notify_waiters();
@@ -1433,5 +1558,177 @@ mod r01_r02_backpressure_tests {
         drop(a);
         drop(b);
         sys.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn io_p5_lazy_write_queue_defers_storage_until_first_write_and_seals_without_alloc_on_close() {
+        let idle = BoundedIoWriteQueue::<Bytes>::new(1_024, 4 * 1024 * 1024);
+        assert!(
+            !idle.is_storage_allocated(),
+            "IO-P5: newly constructed queue must not eagerly allocate BoundedMpmcRing"
+        );
+        assert!(idle.is_empty());
+        assert!(idle.pop().is_none());
+        idle.close();
+        assert!(
+            !idle.is_storage_allocated(),
+            "IO-P5: closing an idle queue must not allocate ring storage"
+        );
+        assert_eq!(
+            idle.try_push_or_return(Bytes::from_static(b"late"), 4)
+                .unwrap_err()
+                .0,
+            SendError::ProxyUnreachable
+        );
+        assert!(
+            !idle.is_storage_allocated(),
+            "IO-P5: pushing to an already-closed queue must not allocate ring storage"
+        );
+
+        let active = BoundedIoWriteQueue::<Bytes>::new(1_024, 4 * 1024 * 1024);
+        assert!(!active.is_storage_allocated());
+        active
+            .try_push_or_return(Bytes::from_static(b"hello"), 5)
+            .unwrap();
+        assert!(
+            active.is_storage_allocated(),
+            "IO-P5: first write must allocate backing storage lazily"
+        );
+        assert_eq!(active.pop(), Some(Bytes::from_static(b"hello")));
+        active.release_budget(1, 5);
+        assert!(active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn io_b4_zero_byte_waiter_wakes_when_avail_frames_nonzero_and_avail_bytes_zero() {
+        let sys = ActorSystem::new(Default::default()).unwrap();
+
+        // Case 1: Queue has 2 frame slots and 1024 byte budget.
+        // Slot 1 holds 1024 bytes, Slot 2 holds 0 bytes -> (avail_frames=0, avail_bytes=0).
+        // Releasing Slot 2 frees 1 frame slot with 0 bytes -> (avail_frames=1, avail_bytes=0).
+        // A parked 0-byte UDP waiter MUST wake and succeed immediately!
+        let q = BoundedIoWriteQueue::<Bytes>::new(2, 1024);
+        q.try_push_or_return(Bytes::from(vec![1u8; 1024]), 1024)
+            .unwrap();
+        q.try_push_or_return(Bytes::new(), 0).unwrap();
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut zero_fut = Box::pin(q.push_async(&sys, Bytes::new(), 0, None));
+        assert!(zero_fut.as_mut().poll(&mut cx).is_pending());
+
+        // Drain the 0-byte slot while the 1024-byte slot still occupies 100% of byte budget.
+        assert_eq!(q.pop().map(|b| b.len()), Some(1024));
+        // Re-push 1024-byte item? Instead, drain the second (0-byte) item by popping both
+        // and keeping 1024 bytes accounted as in-flight:
+        assert_eq!(q.pop().map(|b| b.len()), Some(0));
+        // Release ONLY the 0-byte slot's permit -> avail_items = 1, avail_bytes = 0!
+        q.release_budget(1, 0);
+        assert_eq!(q.available_budget(), (1, 0));
+
+        assert!(
+            matches!(zero_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))),
+            "IO-B4: 0-byte waiter must wake when avail_frames > 0 even if avail_bytes == 0"
+        );
+        drop(zero_fut);
+
+        // Case 2: [Waiter1(1024B), Waiter2(0B)] parked behind full queue (2 slots, 1024 bytes).
+        // Releasing (2, 1024) must wake BOTH Waiter1 and Waiter2 (rem_bytes hitting 0 must
+        // not short-circuit before visiting Waiter2).
+        let q2 = BoundedIoWriteQueue::<Bytes>::new(2, 1024);
+        q2.try_push_or_return(Bytes::from(vec![2u8; 1024]), 1024)
+            .unwrap();
+        q2.try_push_or_return(Bytes::new(), 0).unwrap();
+
+        let mut w1 = Box::pin(q2.push_async(&sys, Bytes::from(vec![3u8; 1024]), 1024, None));
+        let mut w2 = Box::pin(q2.push_async(&sys, Bytes::new(), 0, None));
+        assert!(w1.as_mut().poll(&mut cx).is_pending());
+        assert!(w2.as_mut().poll(&mut cx).is_pending());
+
+        assert!(q2.pop().is_some());
+        assert!(q2.pop().is_some());
+        q2.release_budget(2, 1024);
+
+        assert!(
+            matches!(w1.as_mut().poll(&mut cx), Poll::Ready(Ok(()))),
+            "IO-B4: 1024B waiter must succeed"
+        );
+        assert!(
+            matches!(w2.as_mut().poll(&mut cx), Poll::Ready(Ok(()))),
+            "IO-B4: trailing 0-byte waiter must also wake and succeed after rem_bytes hits 0"
+        );
+
+        drop(w1);
+        drop(w2);
+        sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn io_p3_writer_sleeping_bit_gates_wakeup_without_lost_notifications() {
+        let q = Arc::new(BoundedIoWriteQueue::<u64>::new(64, 64 * 8));
+
+        // While writer is awake (not armed), push must NOT leave a spurious wakeup permit.
+        q.try_push_or_return(1, 8).unwrap();
+        assert_eq!(q.pop(), Some(1));
+        q.release_budget(1, 8);
+
+        let notified = q.writer_notified();
+        tokio::pin!(notified);
+        assert!(
+            !notified.as_mut().enable(),
+            "IO-P3: push while writer awake must not store redundant Notify permit"
+        );
+
+        // Once writer arms `mark_writer_sleeping()`, the very next push MUST wake `notified`.
+        let sleep_guard = q.mark_writer_sleeping();
+        q.try_push_or_return(2, 8).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), &mut notified)
+            .await
+            .expect("IO-P3: push while writer sleeping must wake writer_notified");
+        drop(sleep_guard);
+        assert_eq!(q.pop(), Some(2));
+        q.release_budget(1, 8);
+
+        // Multi-threaded producer/consumer stress verifying zero lost wakeups.
+        let total = 20_000u64;
+        let q_prod = Arc::clone(&q);
+        let prod = std::thread::spawn(move || {
+            for i in 0..total {
+                loop {
+                    match q_prod.try_push_or_return(i, 8) {
+                        Ok(()) => break,
+                        Err((SendError::WriteQueueFull, _)) => std::thread::yield_now(),
+                        Err((e, _)) => panic!("unexpected error: {e:?}"),
+                    }
+                }
+            }
+            q_prod.retire_writes();
+        });
+
+        let mut expected = 0u64;
+        while expected < total {
+            let mut drained = 0usize;
+            while let Some(v) = q.pop() {
+                assert_eq!(v, expected);
+                expected += 1;
+                drained += 1;
+            }
+            if drained > 0 {
+                q.release_budget(drained, drained * 8);
+                continue;
+            }
+            let n = q.writer_notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            let _guard = q.mark_writer_sleeping();
+            if !q.is_empty() || (q.is_writes_retired() && !q.has_active_enqueuers()) {
+                continue;
+            }
+            tokio::time::timeout(Duration::from_secs(5), &mut n)
+                .await
+                .expect("IO-P3: writer must never miss a wakeup under concurrent stress");
+        }
+        prod.join().unwrap();
+        assert_eq!(expected, total);
     }
 }

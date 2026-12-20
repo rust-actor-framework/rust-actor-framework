@@ -29,6 +29,13 @@ The initial public GitHub and crates.io release is `0.3.0`.
   - Replaced per-member `Arc<AtomicBool>` flags in `Multicaster<P>` with a single lazily allocated shared `Arc<AtomicIsize>` dead counter, eliminating N heap allocations and fan-out pointer chasing, making `len()` / `is_empty()` strictly `O(1)`, moving the original `Arc<P>` directly into the final local subscriber without an extra `Arc::clone`, and adding `Multicaster::{prune, push_msg_from_blocking, push_urgent, push_msg_urgent, push_urgent_from, push_msg_urgent_from, push_urgent_from_blocking}` plus hysteresis capacity shrinking.
   - Implemented `remote_wire_encode_plan` / `encode_plan` for `BroadcastMessage<P>` and carried `WireEncodePlan::detached_tail_len` (`full_contiguous_hint()`) into `encode_broadcast_body` to avoid 4-byte-to-1 MiB reallocations on large `raf_binary` `Bytes` broadcasts.
   - Sized `< 1 KiB` pre-encoded remote broadcast frames to their exact wire header length (eliminating per-subscriber `Box<Shared>` allocations on `BytesMut::freeze()`), added single-allocation `WireFrame::encode_routed_one_way_preencoded` for multi-hop `Routed` broadcasts, and fast-failed missing routes without copying large payloads.
+- Optimized TCP/UDP/TLS `raf::io` (`io_broker`) hot paths and idle memory footprint with zero new `unsafe` code:
+  - Added single-poll non-blocking fast paths for TCP/TLS reads and writes (`run_tcp_reader_loop`, `poll_writer_io_with_guards`), bypassing `Notify` waitlist registration, `SeqCst` fences, and 7-branch `tokio::select!` whenever sockets are immediately ready.
+  - Reused the accepted-connection `io_tasks` task inline for `run_tcp_reader_loop` in both `TcpServer::bind_broker` and `TcpServer::bind_per_connection`, eliminating 1 Tokio task allocation and 3 global `io_tasks` mutex acquisitions per connection.
+  - Packed `IO_WRITER_SLEEPING_BIT` into `BoundedIoWriteQueue::lifecycle_and_enq` so `IoEnqueueGuard::drop` skips `writer_wake.notify_one()` while the writer loop is awake with zero extra atomic RMWs and strict `AcqRel` linearizability.
+  - Lazily allocated `BoundedIoWriteQueue` backing storage (`BoundedMpmcRing` / `ConcurrentQueue`) on first outbound write and deferred plain-TCP `BytesMut` read-buffer and writer batch allocations until first readability/write, cutting idle server RSS by ~64% (`63.0 -> 22.5 KiB/conn`).
+  - Cached parsed `Arc<rustls::RootCertStore>` across cloned `TlsCaBundle` instances, boxed `TlsClientConfigKind::Standard` with cached `OnceLock<Arc<rustls::ClientConfig>>`, and added `TlsClientConfig::build_rustls_config()`.
+  - Isolated `TcpConnInner` hot writer and lifecycle atomics onto separate 64-byte cache lines and added an IP-literal fast path to `UdpEndpoint::connect_host`.
 
 ### Fixed
 - Tightened the fixed-layout `HashMap` / `BTreeMap` fast-path condition to require both key and value wire widths to be non-zero (`kf > 0 && vf > 0`), ensuring mixed non-zero/ZST maps always enforce RAF's cumulative zero-byte work budget.
@@ -44,6 +51,14 @@ The initial public GitHub and crates.io release is `0.3.0`.
   - Replaced `std::any::type_name` discrimination in `ActorSystem::register_protocol` with `Protocol::INNER_WIRE_NAME` (`BroadcastMessage<P>` forwards `Some(P::WIRE_NAME)`), allowing rolling-upgrade versions of the same inner protocol to coexist in one `ActorSystem` while still catching inner `ProtocolId` collisions.
   - Preserved exact `RemoteEncodeError::Codec` in `ProxyControlBlock::send_preencoded_one_way` so multi-hop `Routed` `FrameTooLarge` reports under `BroadcastReport::encode_failed` without misreporting `mailbox_full` or evicting healthy subscribers, and added missing `!replacement.is_writes_retired()` validation on routed retirement retries.
   - Cleared `sender` to `None` when inbound `OneWay` `source_node` clamping rejects `NodeId::INVALID`, `sys.node_id()` (e.g. Node A -> remote `BroadcastActor` on Node B -> subscriber on Node A), or unvalidated third-node relays, avoiding fabricated `(peer, foreign_actor_id)` sender addresses.
+- Fixed seven `raf::io` (`io_broker`) concurrency, lifecycle, and backpressure bugs with deterministic regression coverage:
+  - Moved `fence(Ordering::SeqCst)` in `TcpConnInner::on_peer_eof` ahead of `peer_eof_wake.notify_waiters()` to close a Dekker Store-Load lost-wakeup race on stalled zero-window writers.
+  - Added graceful outbound write retirement (`UdpInner::retire_writes_on_local_exit`) for `Normal` / `Unreachable` actor exits (and `Normal` exits during `ActorSystem::shutdown()`), preserving final queued UDP datagrams instead of hard-closing `write_queue`.
+  - Routed explicit TLS `flush()` through `poll_writer_io_with_guards` so stalled zero-window flushes honor `graceful_retire_wait` and sliding 2-second stall deadlines after `peer_eof` or `shutdown_write()`.
+  - Fixed `SpaceWaiterSlot` byte-budget wakeup checks so 0-byte UDP datagram waiters (`needed_bytes == 0`) still wake whenever `avail_frames > 0` even when `avail_bytes == 0` or `rem_bytes` reaches `0`.
+  - Passed `conn_graceful_retire_rx` into `TcpServer::bind_broker`'s `finish_accepted_stream` TLS handshake and `NewConnection` delivery so stalled handshakes abort immediately upon graceful broker exit.
+  - Marked `write_queue.close()` when `SystemShutdown` interrupts `bounded_graceful_shutdown_write` so `TcpWriterHandle::is_closed()` never remains `false` after both pumps exit.
+  - Replaced `yield_now()` busy spins during TCP/UDP shutdown active-enqueuer draining with sleep-armed `writer_notified()` waits, bounded per-turn `WriteAck` / `UdpEvent::Sent` draining to 64 entries so continuous ack traffic cannot starve inbound reads, and corrected `UdpConfig::reuse_address` default documentation.
 
 ## [0.3.1] - 2026-12-19
 
