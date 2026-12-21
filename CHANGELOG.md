@@ -4,8 +4,8 @@ All notable changes to `rust-actor-framework` (`raf`) and its official workspace
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Versions `0.1.0` and `0.2.0` below describe internal development milestones.
-The initial public GitHub and crates.io release is `0.3.0`.
+The dates for `0.1.0`, `0.2.0`, and `0.3.0` mark when development of each version was completed.
+Versions `0.1.0` and `0.2.0` were internal milestones. Version `0.3.0` was the first public release on GitHub and crates.io.
 
 ## [Unreleased]
 
@@ -95,7 +95,7 @@ The initial public GitHub and crates.io release is `0.3.0`.
   - Support empty tuple and named variants in generated frame plans.
 - Removed two bookkeeping allocations from the `wincode_serde` scope per encode or decode.
 
-## [0.3.0] - 2026-12-17
+## [0.3.0] - 2026-12-15
 
 ### Added
 - **Deterministic Single-Actor Test Harness (`feature = "test-util"`)**: Added `TestActorHarness<A>` (`start`, `actor_ref`, `actor`, `actor_mut`, `push`, `step_one`, `drain_idle`, `advance_and_drain`, `stop`) enabling synchronous single-step message execution and between-step state inspection on the caller's thread with zero intrusion on production hot paths.
@@ -118,7 +118,7 @@ The initial public GitHub and crates.io release is `0.3.0`.
   - Added segmented `write_vectored` (`IoSlice`) zero-copy outbound writes for large remote multicast payloads and plaintext `raf::io` TCP connections.
   - Indexed `ProxyRegistry` and `LinkSessionTable` by `NodeId` (`O(peer_items)` disconnect cleanup), lazily allocated connection `high_queue` buffers to cut idle per-connection memory, added byte-budget-aware writer wakeups, and eliminated temporary heap keys in `peer_for_host` lookups.
 
-## [0.2.0] - 2026-12-15
+## [0.2.0] - 2026-08-20
 
 ### Added
 - **Per-Variant Mixed Sync/Async Dispatch & Two-Phase Spawning**: Added `#[variant(async)]` and `#[request(..., async)]` (`DispatchMode::Mixed`), `Spawner` builder (`sys.spawner()`), and two-phase `spawn_with` / `spawn_ready_with` reusing the merged `MaybeUninit<A>` control-block slot.
@@ -130,7 +130,7 @@ The initial public GitHub and crates.io release is `0.3.0`.
 ### Fixed
 - Hardened full-stack `InstanceNonce` generation isolation across `ProxyControlBlock`, `PendingTable`, and `LinkSessionTable`; resolved inline re-entrant `Waker` livelock in `SingleConsumerWaker`; enforced strict cross-channel `High`/`Normal` FIFO ordering on `Stash::unstash_all`; and added lexical `unsafe` whitelist auditing across `#[cfg(test)]` and `#[cfg_attr(...)]` boundaries.
 
-## [0.1.0] - 2026-12-14
+## [0.1.0] - 2025-09-25
 
 ### Added
 - **Static-Protocol Actor Microkernel**: Initial release of `rust-actor-framework` (`raf`) and `raf-macros` targeting Rust Edition `2024` (MSRV `1.100`, `panic = "unwind"`).
