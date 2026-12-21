@@ -153,22 +153,63 @@ fn detach_hooks_unlocked(hooks: Vec<(LocalWeakHeader, AttachmentId)>) {
     }
 }
 
+/// Number of striped per-edge wire-ordering mutexes serializing edge state
+/// changes with outbound `LinkEstablish` / `LinkRemove` / `LinkExited` control
+/// frame enqueue (`BUG-05`). Power of two for bitmask indexing.
+const WIRE_ORDER_SHARDS: usize = 16;
+
+#[inline]
+fn wire_order_shard(key: LinkEdgeKey) -> usize {
+    let mut h =
+        key.peer_node.0 ^ key.remote_actor.0.rotate_left(21) ^ key.local_actor.0.rotate_left(42);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    (h as usize) & (WIRE_ORDER_SHARDS - 1)
+}
+
+/// Shared interior of [`LinkSessionTable`].
+///
+/// Strict lock hierarchy (prevents AB-BA deadlock with `RemoteManager::peers`
+/// and `ProxyRegistry::proxies`):
+/// 1. `wire_order[shard(key)]` (outermost; NEVER acquired while holding `state`,
+///    `ProxyControlBlock::state`, `ProxyRegistry::proxies`, or `RemoteManager::peers`)
+/// 2. `state` (always dropped BEFORE calling `send_control_frame`, `detach_on_terminate`,
+///    or `ProxyControlBlock::remove_link_if_gen`)
+/// 3. `ProxyControlBlock::send_control_frame` / `RemoteManager::send_control_frame_or_routed`
+struct LinkSessionInner {
+    wire_order: [Mutex<()>; WIRE_ORDER_SHARDS],
+    state: Mutex<LinkSessionState>,
+}
+
+impl LinkSessionInner {
+    #[inline]
+    fn lock_wire_order(&self, key: LinkEdgeKey) -> std::sync::MutexGuard<'_, ()> {
+        self.wire_order[wire_order_shard(key)]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+}
+
 /// Connection-level weak symmetric remote Link session table.
 pub(crate) struct LinkSessionTable {
-    state: Arc<Mutex<LinkSessionState>>,
+    inner: Arc<LinkSessionInner>,
 }
 
 impl LinkSessionTable {
     pub(crate) fn new() -> Self {
         Self {
-            state: Arc::new(Mutex::new(LinkSessionState {
-                edges: HashMap::new(),
-                peer_edges: HashMap::new(),
-                local_edges: HashMap::new(),
-                hooks: HashMap::new(),
-                next_hook_gen: 0,
-                next_outbound_gen: 0,
-            })),
+            inner: Arc::new(LinkSessionInner {
+                wire_order: std::array::from_fn(|_| Mutex::new(())),
+                state: Mutex::new(LinkSessionState {
+                    edges: HashMap::new(),
+                    peer_edges: HashMap::new(),
+                    local_edges: HashMap::new(),
+                    hooks: HashMap::new(),
+                    next_hook_gen: 0,
+                    next_outbound_gen: 0,
+                }),
+            }),
         }
     }
 
@@ -179,7 +220,7 @@ impl LinkSessionTable {
         local_header: &LocalWeakHeader,
         proxy: &Arc<ProxyControlBlock>,
     ) {
-        self.establish_outbound_impl(local_header, proxy, || {});
+        self.establish_outbound_impl(local_header, proxy, || {}, || {}, || {});
     }
 
     fn establish_outbound_impl(
@@ -187,6 +228,8 @@ impl LinkSessionTable {
         local_header: &LocalWeakHeader,
         proxy: &Arc<ProxyControlBlock>,
         before_add_link: impl FnOnce(),
+        before_wire_lock: impl FnOnce(),
+        after_still_owned_before_send: impl FnOnce(),
     ) {
         // Never install or emit `LinkEstablish` on behalf of an already-terminated
         // local actor (`WL-B2`; lock-free atomic fast check on live actors).
@@ -212,7 +255,7 @@ impl LinkSessionTable {
         }
 
         let (my_gen, need_hook_gen) = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
             let st = &mut *st;
             if let Some(existing) = st.edges.get_mut(&key) {
                 if existing.proxy.is_none() {
@@ -261,7 +304,7 @@ impl LinkSessionTable {
             // ONLY `proxy = None` so the peer's inbound link is preserved (`R2-BUG-06`).
             let mut to_detach = Vec::new();
             let still_owned = {
-                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(existing) = st.edges.get_mut(&key)
                     && existing.proxy.is_some()
                     && existing.outbound_gen == my_gen
@@ -303,54 +346,43 @@ impl LinkSessionTable {
             self.install_local_exit_hook(proxy.system(), local_header, local_addr.actor_id, gen_id);
         }
 
-        // `BUG-02` & `WL-B2`: Re-verify under `self.state` that our exact
-        // `my_gen` outbound edge is still owned after `proxy.add_link` and
-        // `install_local_exit_hook`. If an inbound `LinkRemove(revoke_both)`,
-        // `LinkExited`, peer disconnect, `remove_outbound`, or local actor exit
-        // revoked `my_gen` while locks were dropped, roll back ONLY `my_gen`
-        // from `proxy.links` (never clobbering a newer generation) and abort
-        // before sending a stale `LinkEstablish`.
+        before_wire_lock();
+
+        // `BUG-02` & `BUG-05`: Serialize the `still_owned` generation check AND
+        // `WireFrame::LinkEstablish` enqueue under the per-edge `wire_order` lock
+        // (dropping `inner.state` before calling `send_control_frame` to preserve
+        // lock hierarchy). Any concurrent `handle_inbound_remove`, `remove_outbound`,
+        // or local exit hook for `key` acquires the same `wire_order` shard:
+        // - If revocation ran first, `still_owned` is `false` -> roll back ONLY
+        //   `my_gen` from `proxy.links` (ABA-safe) and abort without sending a
+        //   stale `LinkEstablish`.
+        // - If `LinkEstablish` ran first, revocation enqueues its compensating
+        //   `LinkRemove` / `LinkExited` strictly AFTER `LinkEstablish` on the wire.
         let still_owned = {
-            let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            st.edges
-                .get(&key)
-                .is_some_and(|e| e.proxy.is_some() && e.outbound_gen == my_gen)
-        };
-        if !still_owned {
-            proxy.remove_link_if_gen(local_addr, my_gen);
-            return;
-        }
-
-        // Always send `LinkEstablish` on first outbound link (including collision
-        // upgrade from an existing inbound edge) so the remote side validates
-        // `export_gen` and crossing `LinkRemove` frames cannot silently erase our
-        // outbound link (`R2-BUG-06`).
-        let sent = proxy.send_control_frame(WireFrame::LinkEstablish {
-            local_actor: local_addr.actor_id,
-            target_exported: remote_addr.actor_id,
-            export_gen: proxy.export_gen(),
-        });
-
-        // Re-check strictly on the cold concurrent-exit path: if `local_header`
-        // terminated while `LinkEstablish` was in flight, its exit hook may
-        // have emitted `LinkExited` ahead of our `LinkEstablish`. Emit a
-        // trailing `LinkExited` strictly AFTER `LinkEstablish` so the remote
-        // peer cleanly tears down the edge and delivers `LinkedExit`.
-        if sent && local_header.is_terminated() {
-            let still_live = self
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .edges
-                .get(&key)
-                .is_some_and(|e| e.proxy.is_some() && e.outbound_gen == my_gen);
-            if !still_live && let Some(local_reason) = local_header.terminated_reason() {
-                let _ = proxy.send_control_frame(WireFrame::LinkExited {
-                    source_actor: local_addr.actor_id,
-                    target_actor: remote_addr.actor_id,
-                    reason: local_reason,
+            let _wire = self.inner.lock_wire_order(key);
+            let owned = {
+                let st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.edges
+                    .get(&key)
+                    .is_some_and(|e| e.proxy.is_some() && e.outbound_gen == my_gen)
+            };
+            if owned {
+                after_still_owned_before_send();
+                // Always send `LinkEstablish` on first outbound link (including collision
+                // upgrade from an existing inbound edge) so the remote side validates
+                // `export_gen` and crossing `LinkRemove` frames cannot silently erase our
+                // outbound link (`R2-BUG-06`).
+                let _ = proxy.send_control_frame(WireFrame::LinkEstablish {
+                    local_actor: local_addr.actor_id,
+                    target_exported: remote_addr.actor_id,
+                    export_gen: proxy.export_gen(),
                 });
             }
+            owned
+        };
+
+        if !still_owned {
+            proxy.remove_link_if_gen(local_addr, my_gen);
         }
     }
 
@@ -371,8 +403,23 @@ impl LinkSessionTable {
 
         let mut to_detach = Vec::new();
         let removed_entry = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            remove_edge_locked(&mut st, &key, &mut to_detach)
+            let _wire = self.inner.lock_wire_order(key);
+            let removed = {
+                let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+                remove_edge_locked(&mut st, &key, &mut to_detach)
+            };
+            if let Some(ref entry) = removed {
+                // Emit a single unambiguous `LinkRemove` frame tagged with
+                // `revoke_both: entry.inbound` (`R3-BUG-05`) under `wire_order`
+                // so a concurrent `establish_outbound` can never emit a stale
+                // `LinkEstablish` after this `LinkRemove` (`BUG-05`).
+                proxy.send_control_frame(WireFrame::LinkRemove {
+                    local_actor: local_addr.actor_id,
+                    target_exported: remote_addr.actor_id,
+                    revoke_both: entry.inbound,
+                });
+            }
+            removed
         };
         detach_hooks_unlocked(to_detach);
 
@@ -380,19 +427,10 @@ impl LinkSessionTable {
         // so `unlink` takes effect immediately even against in-flight control signals (`V02-M06`).
         local_header.suppress_queued_linked_exit(remote_addr);
 
-        if let Some(entry) = removed_entry {
-            if entry.outbound_gen != 0 {
-                proxy.remove_link_if_gen(local_addr, entry.outbound_gen);
-            }
-            // Emit a single unambiguous `LinkRemove` frame tagged with
-            // `revoke_both: entry.inbound` (`R3-BUG-05`), distinguishing
-            // 1-direction cancellation from full symmetric bidirectional unlink
-            // so crossing `unlink` + re-`link` races converge in 1 step!
-            proxy.send_control_frame(WireFrame::LinkRemove {
-                local_actor: local_addr.actor_id,
-                target_exported: remote_addr.actor_id,
-                revoke_both: entry.inbound,
-            });
+        if let Some(entry) = removed_entry
+            && entry.outbound_gen != 0
+        {
+            proxy.remove_link_if_gen(local_addr, entry.outbound_gen);
         }
     }
 
@@ -435,7 +473,7 @@ impl LinkSessionTable {
         };
 
         let (became_inbound, need_hook_gen, capacity_exceeded) = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(existing) = st.edges.get_mut(&key) {
                 let was_inbound = existing.inbound;
                 existing.inbound = true;
@@ -489,7 +527,7 @@ impl LinkSessionTable {
         {
             let mut to_detach = Vec::new();
             let revoked_inbound = {
-                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(existing) = st.edges.get_mut(&key)
                     && existing.proxy.is_some()
                 {
@@ -523,7 +561,7 @@ impl LinkSessionTable {
         }
     }
 
-    /// Handles an inbound `WireFrame::LinkRemove` from `peer_node` (`R3-BUG-05`).
+    /// Handles an inbound `WireFrame::LinkRemove` from `peer_node` (`R3-BUG-05`, `BUG-05`).
     pub(crate) fn handle_inbound_remove(
         &self,
         sys: &ActorSystem,
@@ -538,36 +576,58 @@ impl LinkSessionTable {
             local_actor,
         };
         let mut to_detach = Vec::new();
-        let mut notify_peer_outbound_cancelled = false;
         let removed = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if !revoke_both {
-                if let Some(existing) = st.edges.get_mut(&key) {
-                    if existing.proxy.is_some() {
-                        // A 1-direction `LinkRemove(revoke_both = false)` cancels ONLY
-                        // the peer's earlier inbound half (even if `inbound` was already
-                        // cleared), preserving our active outbound link (`R2-BUG-06` / `R3-BUG-05`).
-                        existing.inbound = false;
-                        None
+            let _wire = self.inner.lock_wire_order(key);
+            let mut notify_peer_outbound_cancelled = false;
+            let removed = {
+                let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+                if !revoke_both {
+                    if let Some(existing) = st.edges.get_mut(&key) {
+                        if existing.proxy.is_some() {
+                            // A 1-direction `LinkRemove(revoke_both = false)` cancels ONLY
+                            // the peer's earlier inbound half (even if `inbound` was already
+                            // cleared), preserving our active outbound link (`R2-BUG-06` / `R3-BUG-05`).
+                            existing.inbound = false;
+                            None
+                        } else {
+                            remove_edge_locked(&mut st, &key, &mut to_detach)
+                        }
                     } else {
-                        remove_edge_locked(&mut st, &key, &mut to_detach)
+                        None
                     }
                 } else {
-                    None
+                    if let Some(existing) = st.edges.get(&key)
+                        && !existing.inbound
+                        && existing.proxy.is_some()
+                    {
+                        // Crossing `B.unlink(A)` (`revoke_both = true`) arrived right
+                        // after `A.unlink(B); A.link(B)`: remove our fresh outbound
+                        // edge AND send ONE `LinkRemove(revoke_both = false)` under
+                        // `wire_order` so it is strictly ordered after any already-sent
+                        // `LinkEstablish`, or prevents a not-yet-sent `LinkEstablish`
+                        // from ever being transmitted (`BUG-05`).
+                        notify_peer_outbound_cancelled = true;
+                    }
+                    remove_edge_locked(&mut st, &key, &mut to_detach)
                 }
-            } else {
-                if let Some(existing) = st.edges.get(&key)
-                    && !existing.inbound
-                    && existing.proxy.is_some()
-                {
-                    // Crossing `B.unlink(A)` (`revoke_both = true`) arrived right
-                    // after `A.unlink(B); A.link(B)`: remove our fresh outbound
-                    // edge AND send ONE `LinkRemove(revoke_both = false)` so B
-                    // also drops its inbound half and both sides converge in 1 step!
-                    notify_peer_outbound_cancelled = true;
+            };
+            if notify_peer_outbound_cancelled {
+                let frame = WireFrame::LinkRemove {
+                    local_actor,
+                    target_exported: remote_actor,
+                    revoke_both: false,
+                };
+                let sent_via_proxy = removed
+                    .as_ref()
+                    .and_then(|e| e.proxy.as_ref().and_then(Weak::upgrade))
+                    .is_some_and(|pcb| pcb.send_control_frame(frame.clone()));
+                if !sent_via_proxy {
+                    let _ = sys
+                        .remote_manager()
+                        .send_control_frame_or_routed(sys, peer_node, None, &frame);
                 }
-                remove_edge_locked(&mut st, &key, &mut to_detach)
             }
+            removed
         };
         detach_hooks_unlocked(to_detach);
         if let Some(entry) = removed {
@@ -577,18 +637,6 @@ impl LinkSessionTable {
                 .suppress_queued_linked_exit(ActorAddr::new(peer_node, remote_actor));
             if let Some(pcb) = entry.proxy.and_then(|w| w.upgrade()) {
                 pcb.remove_link_if_gen(entry.local_header.addr(), entry.outbound_gen);
-            }
-            if notify_peer_outbound_cancelled {
-                let _ = sys.remote_manager().send_control_frame_or_routed(
-                    sys,
-                    peer_node,
-                    None,
-                    &WireFrame::LinkRemove {
-                        local_actor,
-                        target_exported: remote_actor,
-                        revoke_both: false,
-                    },
-                );
             }
         }
     }
@@ -614,7 +662,7 @@ impl LinkSessionTable {
         );
         let mut to_detach = Vec::new();
         let delivery = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
             if is_unpublish
                 && let Some(existing) = st.edges.get_mut(&key)
                 && existing.inbound
@@ -654,7 +702,7 @@ impl LinkSessionTable {
     /// invoking any external callbacks (allowing `RemoteManager` to snapshot
     /// atomically under `peers` and dispatch strictly outside locks).
     pub(crate) fn take_for_peer(&self, peer_node: NodeId) -> RemovedPeerLinks {
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         let Some(peer_set) = st.peer_edges.remove(&peer_node) else {
             return RemovedPeerLinks::default();
         };
@@ -717,7 +765,7 @@ impl LinkSessionTable {
         );
         let mut to_detach = Vec::new();
         let affected: Vec<LocalWeakHeader> = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
             linked_locals
                 .iter()
                 .filter_map(|(local_addr, &expected_gen)| {
@@ -765,7 +813,7 @@ impl LinkSessionTable {
     ) -> Vec<(NodeId, ActorId)> {
         let mut to_detach = Vec::new();
         let notify_peers = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
             let candidate_keys: Vec<LinkEdgeKey> = st
                 .local_edges
                 .get(&local_actor)
@@ -811,7 +859,7 @@ impl LinkSessionTable {
     /// Clears all remaining link sessions during `ActorSystem::shutdown()`.
     pub(crate) fn clear_all(&self) {
         let to_detach: Vec<(LocalWeakHeader, AttachmentId)> = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
             st.edges.clear();
             st.peer_edges.clear();
             st.local_edges.clear();
@@ -826,7 +874,8 @@ impl LinkSessionTable {
     /// Returns the number of currently active weak remote link edges (for tests/soak).
     #[allow(dead_code)]
     pub(crate) fn len(&self) -> usize {
-        self.state
+        self.inner
+            .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .edges
@@ -840,14 +889,14 @@ impl LinkSessionTable {
         local_actor: ActorId,
         expected_gen: u64,
     ) {
-        let weak_state = Arc::downgrade(&self.state);
+        let weak_inner = Arc::downgrade(&self.inner);
         let weak_sys = sys.downgrade_inner();
         let att_id = local_header.attach_on_terminate(move |reason| {
-            let Some(state_arc) = weak_state.upgrade() else {
+            let Some(inner) = weak_inner.upgrade() else {
                 return;
             };
             let affected: Vec<(LinkEdgeKey, LinkEdgeEntry)> = {
-                let mut st = state_arc.lock().unwrap_or_else(|p| p.into_inner());
+                let mut st = inner.state.lock().unwrap_or_else(|p| p.into_inner());
                 st.hooks.remove(&local_actor);
                 let keys = st.local_edges.remove(&local_actor).unwrap_or_default();
                 keys.into_iter()
@@ -875,29 +924,31 @@ impl LinkSessionTable {
                     target_actor: key.remote_actor,
                     reason: reason.clone(),
                 };
-                // `WL-B1`: Route `LinkExited` through `pcb` BEFORE `remove_link`
-                // so `Connecting` proxies queue `LinkExited` strictly behind
-                // `LinkEstablish` in `pending_controls` (preventing permanent
-                // remote zombie links upon promotion) and `Ready` proxies stay
-                // scoped to their bound peer incarnation nonce.
-                let sent_via_proxy = if let Some(pcb) = entry.proxy.as_ref().and_then(Weak::upgrade)
+                // `WL-B1` & `BUG-05`: Serialize `LinkExited` enqueue under
+                // `wire_order` so it ALWAYS follows any in-flight `LinkEstablish`
+                // that already passed `still_owned`, and route through `pcb`
+                // BEFORE `remove_link_if_gen` so `Connecting` proxies preserve
+                // FIFO order and `Ready` proxies stay bound to `bound_peer_nonce`.
+                let pcb_opt = entry.proxy.as_ref().and_then(Weak::upgrade);
                 {
-                    let sent = pcb.send_control_frame(frame.clone());
+                    let _wire = inner.lock_wire_order(key);
+                    let sent_via_proxy = pcb_opt
+                        .as_ref()
+                        .is_some_and(|pcb| pcb.send_control_frame(frame.clone()));
+                    if !sent_via_proxy
+                        && (entry.inbound || entry.proxy.is_none())
+                        && let Some(ref s) = sys_opt
+                    {
+                        let _ = s.remote_manager().send_control_frame_or_routed(
+                            s,
+                            key.peer_node,
+                            None,
+                            &frame,
+                        );
+                    }
+                }
+                if let Some(pcb) = pcb_opt {
                     pcb.remove_link_if_gen(entry.local_header.addr(), entry.outbound_gen);
-                    sent
-                } else {
-                    false
-                };
-                if !sent_via_proxy
-                    && (entry.inbound || entry.proxy.is_none())
-                    && let Some(ref s) = sys_opt
-                {
-                    let _ = s.remote_manager().send_control_frame_or_routed(
-                        s,
-                        key.peer_node,
-                        None,
-                        &frame,
-                    );
                 }
             }
         });
@@ -905,7 +956,7 @@ impl LinkSessionTable {
             return;
         }
         let detach_now = {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
             if st.local_edges.contains_key(&local_actor)
                 && let Some(slot) = st.hooks.get_mut(&local_actor)
                 && slot.gen_id == expected_gen
@@ -1454,9 +1505,15 @@ mod tests {
             .proxy_registry()
             .get_existing(b_addr)
             .expect("ready proxy present");
-        sessions.establish_outbound_impl(&a_hdr, &pcb, || {
-            sessions.handle_inbound_remove(&sys_a, b_addr.node_id, b_addr.actor_id, a_id, true);
-        });
+        sessions.establish_outbound_impl(
+            &a_hdr,
+            &pcb,
+            || {
+                sessions.handle_inbound_remove(&sys_a, b_addr.node_id, b_addr.actor_id, a_id, true);
+            },
+            || {},
+            || {},
+        );
         assert_eq!(
             sessions.len(),
             0,
@@ -1511,10 +1568,16 @@ mod tests {
             .proxy_registry()
             .get_existing(b_addr)
             .expect("fresh ready proxy present");
-        sessions.establish_outbound_impl(&a_hdr, &pcb2, || {
-            sessions.handle_inbound_remove(&sys_a, b_addr.node_id, b_addr.actor_id, a_id, true);
-            sessions.establish_outbound(&a_hdr, &pcb2);
-        });
+        sessions.establish_outbound_impl(
+            &a_hdr,
+            &pcb2,
+            || {
+                sessions.handle_inbound_remove(&sys_a, b_addr.node_id, b_addr.actor_id, a_id, true);
+                sessions.establish_outbound(&a_hdr, &pcb2);
+            },
+            || {},
+            || {},
+        );
         assert_eq!(
             sessions.len(),
             1,
@@ -1542,9 +1605,15 @@ mod tests {
             .proxy_registry()
             .get_existing(b_addr)
             .expect("third ready proxy present");
-        sessions.establish_outbound_impl(&a_hdr, &pcb3, || {
-            pcb3.terminate(ExitReason::RemoteLinkUnreachable);
-        });
+        sessions.establish_outbound_impl(
+            &a_hdr,
+            &pcb3,
+            || {
+                pcb3.terminate(ExitReason::RemoteLinkUnreachable);
+            },
+            || {},
+            || {},
+        );
         assert_eq!(sessions.len(), 0);
         assert_eq!(pcb3.link_count(), 0);
         let dl2 = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -1559,6 +1628,244 @@ mod tests {
 
         drop(remote_b3);
         drop(pcb3);
+        sys_a.shutdown().await.unwrap();
+        sys_b.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bug05_crossing_bidirectional_unlink_and_relink_wire_order_leaves_zero_zombie_edges() {
+        use crate::remote::ConnectConfig;
+        use std::sync::mpsc;
+
+        let sys_a = sys_node(117, 1117);
+        let sys_b = sys_node(118, 1118);
+
+        let ep_a = sys_a
+            .open(ListenConfig::tcp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+            )))
+            .await
+            .unwrap();
+        let ep_b = sys_b
+            .open(ListenConfig::tcp(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+            )))
+            .await
+            .unwrap();
+
+        let a_exported = sys_a
+            .spawn_ready(TrappingActor {
+                exits: Arc::new(Mutex::new(Vec::new())),
+            })
+            .await
+            .unwrap();
+        let b_exported = sys_b
+            .spawn_ready(TrappingActor {
+                exits: Arc::new(Mutex::new(Vec::new())),
+            })
+            .await
+            .unwrap();
+        sys_a.publish(a_exported.clone(), ep_a).await.unwrap();
+        sys_b.publish(b_exported.clone(), ep_b).await.unwrap();
+
+        let remote_b = sys_a
+            .remote_actor::<LinkProto>(ConnectConfig::tcp(ep_b.addr))
+            .await
+            .unwrap();
+        let remote_a = sys_b
+            .remote_actor::<LinkProto>(ConnectConfig::tcp(ep_a.addr))
+            .await
+            .unwrap();
+        let pcb_b = sys_a
+            .remote_manager()
+            .proxy_registry()
+            .get_existing(b_exported.addr())
+            .expect("proxy to B ready");
+        let pcb_a = sys_b
+            .remote_manager()
+            .proxy_registry()
+            .get_existing(a_exported.addr())
+            .expect("proxy to A ready");
+
+        let a_hdr = a_exported.local_weak_header();
+        let b_hdr = b_exported.local_weak_header();
+        let sessions_a = sys_a.remote_manager().link_sessions();
+        let sessions_b = sys_b.remote_manager().link_sessions();
+
+        // Run 5 consecutive rounds across BOTH interleaving points over real TCP:
+        // - `pause_inside_wire_lock = false`: `handle_inbound_remove(revoke_both = true)`
+        //   completes BEFORE `establish_outbound` acquires `wire_order` (stale
+        //   `LinkEstablish` must be suppressed).
+        // - `pause_inside_wire_lock = true`: `establish_outbound` already passed
+        //   `still_owned == true` while holding `wire_order` and pauses before
+        //   sending `LinkEstablish` while B's `LinkRemove(revoke_both = true)` arrives
+        //   on A's real TCP reader thread (`wire_order` guarantees compensating
+        //   `LinkRemove(revoke_both = false)` is enqueued strictly AFTER `LinkEstablish`).
+        for round in 0..5 {
+            for pause_inside_wire_lock in [false, true] {
+                // 1. Establish genuine bidirectional link (A = 1, B = 1).
+                sessions_a.establish_outbound(&a_hdr, &pcb_b);
+                sessions_b.establish_outbound(&b_hdr, &pcb_a);
+                let dl_init = tokio::time::Instant::now() + Duration::from_secs(3);
+                while !(sessions_a.len() == 1 && sessions_b.len() == 1)
+                    && tokio::time::Instant::now() < dl_init
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(sessions_a.len(), 1);
+                assert_eq!(sessions_b.len(), 1);
+                // Ensure both sides have processed each other's inbound `LinkEstablish`
+                // so `inbound == true` on both A and B.
+                let dl_bidir = tokio::time::Instant::now() + Duration::from_secs(3);
+                while !(sessions_a
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap()
+                    .edges
+                    .values()
+                    .all(|e| e.inbound && e.proxy.is_some())
+                    && sessions_b
+                        .inner
+                        .state
+                        .lock()
+                        .unwrap()
+                        .edges
+                        .values()
+                        .all(|e| e.inbound && e.proxy.is_some()))
+                {
+                    assert!(tokio::time::Instant::now() < dl_bidir);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+
+                // 2. Crossing unlink/re-link: A unlinks B (dropping A's edge and
+                //    clearing B's bidirectional edge), then immediately starts
+                //    re-linking B while B's crossing `LinkRemove(revoke_both = true)`
+                //    is delivered across the real TCP connection.
+                sessions_a.remove_outbound(&a_hdr, &pcb_b);
+                assert_eq!(sessions_a.len(), 0);
+                let dl_b_clear = tokio::time::Instant::now() + Duration::from_secs(3);
+                while sessions_b.len() > 0 && tokio::time::Instant::now() < dl_b_clear {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                assert_eq!(sessions_b.len(), 0);
+
+                let (entered_tx, entered_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let sys_a_thread = sys_a.clone();
+                let a_hdr_thread = a_hdr.clone();
+                let pcb_b_thread = Arc::clone(&pcb_b);
+                let relink_thread = std::thread::spawn(move || {
+                    let s_a = sys_a_thread.remote_manager().link_sessions();
+                    if pause_inside_wire_lock {
+                        s_a.establish_outbound_impl(
+                            &a_hdr_thread,
+                            &pcb_b_thread,
+                            || {},
+                            || {},
+                            || {
+                                entered_tx.send(()).unwrap();
+                                release_rx.recv().unwrap();
+                            },
+                        );
+                    } else {
+                        s_a.establish_outbound_impl(
+                            &a_hdr_thread,
+                            &pcb_b_thread,
+                            || {},
+                            || {
+                                entered_tx.send(()).unwrap();
+                                release_rx.recv().unwrap();
+                            },
+                            || {},
+                        );
+                    }
+                });
+
+                // Wait until A's re-link has inserted its fresh outbound edge
+                // (`inbound == false, proxy.is_some()`) and reached the target window.
+                entered_rx.recv().unwrap();
+                assert_eq!(sessions_a.len(), 1);
+
+                // Deliver B's in-flight crossing `LinkRemove(revoke_both = true)`
+                // deterministically over the real TCP connection.
+                assert!(pcb_a.send_control_frame(WireFrame::LinkRemove {
+                    local_actor: b_exported.addr().actor_id,
+                    target_exported: a_exported.addr().actor_id,
+                    revoke_both: true,
+                }));
+
+                if pause_inside_wire_lock {
+                    // Release from an independent OS thread so Tokio's timer driver
+                    // cannot be stalled while A's TCP reader task blocks on `wire_order`.
+                    let releaser = std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(20));
+                        release_tx.send(()).unwrap();
+                    });
+                    relink_thread.join().unwrap();
+                    releaser.join().unwrap();
+                } else {
+                    // Wait deterministically until A's real TCP reader thread processes
+                    // B's `LinkRemove(revoke_both = true)` and removes A's fresh edge.
+                    let dl_rm = tokio::time::Instant::now() + Duration::from_secs(3);
+                    while sessions_a.len() > 0 && tokio::time::Instant::now() < dl_rm {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    assert_eq!(
+                        sessions_a.len(),
+                        0,
+                        "round {round}: A must have processed inbound LinkRemove(revoke_both=true)"
+                    );
+                    release_tx.send(()).unwrap();
+                    relink_thread.join().unwrap();
+                }
+
+                // Flush A -> B control stream and wait for full convergence.
+                if let Some(conn_a) = sys_a.remote_manager().get_connection(sys_b.node_id()) {
+                    let _ = conn_a.send_control_frame(&WireFrame::Ping { seq: 500 + round });
+                }
+                let dl_conv = tokio::time::Instant::now() + Duration::from_secs(3);
+                while !(sessions_a.len() == 0
+                    && sessions_b.len() == 0
+                    && pcb_b.link_count() == 0
+                    && pcb_a.link_count() == 0)
+                    && tokio::time::Instant::now() < dl_conv
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // Extra settle check to make sure no delayed stale `LinkEstablish`
+                // arrives on B after convergence.
+                tokio::time::sleep(Duration::from_millis(15)).await;
+
+                assert_eq!(
+                    sessions_a.len(),
+                    0,
+                    "BUG-05 round {round} (inside_lock={pause_inside_wire_lock}): A must converge to 0 edges"
+                );
+                assert_eq!(
+                    sessions_b.len(),
+                    0,
+                    "BUG-05 round {round} (inside_lock={pause_inside_wire_lock}): B must NOT retain a one-sided zombie edge"
+                );
+                assert_eq!(
+                    pcb_b.link_count(),
+                    0,
+                    "BUG-05 round {round} (inside_lock={pause_inside_wire_lock}): pcb_b.links must be 0"
+                );
+                assert_eq!(
+                    pcb_a.link_count(),
+                    0,
+                    "BUG-05 round {round} (inside_lock={pause_inside_wire_lock}): pcb_a.links must be 0"
+                );
+            }
+        }
+
+        drop(remote_a);
+        drop(remote_b);
+        drop(pcb_a);
+        drop(pcb_b);
         sys_a.shutdown().await.unwrap();
         sys_b.shutdown().await.unwrap();
     }

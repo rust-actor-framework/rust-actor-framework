@@ -600,16 +600,20 @@ async fn drain_udp_writes_on_shutdown(
         }
         let Some(item) = inner.write_queue.pop() else {
             // `BUG-01`: Check `retired && enqueuers == 0` BEFORE re-checking
-            // queue emptiness so a tail datagram pushed right after our empty
+            // queue readiness so a tail datagram pushed right after our empty
             // `pop()` is flushed instead of dropped.
             if inner.write_queue.is_retired_and_drained() {
                 return;
             }
-            if !inner.write_queue.is_empty() {
-                continue;
-            }
+            // `BUG-06`: Enforce shutdown `deadline` BEFORE any retry branch and
+            // check `has_ready_item()` (published head slot) instead of `!is_empty()`
+            // so a producer preempted after `BoundedMpmcRing` `tail` CAS sleeps
+            // until notified or `deadline` instead of busy-spinning.
             if tokio::time::Instant::now() >= deadline {
                 return;
+            }
+            if inner.write_queue.has_ready_item() {
+                continue;
             }
             let notified = inner.write_queue.writer_notified();
             tokio::pin!(notified);
@@ -618,7 +622,7 @@ async fn drain_udp_writes_on_shutdown(
             if inner.write_queue.is_closed() {
                 return;
             }
-            if !inner.write_queue.is_empty() || inner.write_queue.is_retired_and_drained() {
+            if inner.write_queue.has_ready_item() || inner.write_queue.is_retired_and_drained() {
                 continue;
             }
             tokio::select! {
@@ -876,11 +880,11 @@ async fn run_udp_writer_loop(mut exit_guard: UdpWriterExitGuard, socket: Arc<Udp
             return;
         }
 
-        if processed_items >= 64 && !inner.write_queue.is_empty() {
+        if processed_items >= 64 && inner.write_queue.has_ready_item() {
             tokio::task::yield_now().await;
             continue;
         }
-        if !inner.write_queue.is_empty() {
+        if inner.write_queue.has_ready_item() {
             continue;
         }
 
@@ -904,7 +908,7 @@ async fn run_udp_writer_loop(mut exit_guard: UdpWriterExitGuard, socket: Arc<Udp
             drain_udp_writes_on_shutdown(&inner, &socket, deadline, &mut close_notified).await;
             return;
         }
-        if !inner.write_queue.is_empty() {
+        if inner.write_queue.has_ready_item() {
             continue;
         }
 
@@ -1746,5 +1750,173 @@ mod tests {
 
         drop(udp);
         sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bug06_udp_drain_respects_deadline_without_spinning_on_reserved_mpmc_slot() {
+        // 1. Deadline enforcement with zero busy-spin while a producer is
+        //    preempted after `BoundedMpmcRing` `tail` CAS and before `sequence.store`.
+        {
+            let sys = ActorSystem::new(Default::default()).unwrap();
+            let peer_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let peer_addr = peer_sock.local_addr().unwrap();
+            let local_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let inner = Arc::new(UdpInner {
+                id: allocate_datagram_id(),
+                local_addr: local_sock.local_addr().unwrap(),
+                connected_peer: Some(peer_addr),
+                max_datagram_size: 1472,
+                ack_writes: false,
+                socket: std::sync::RwLock::new(Some(Arc::clone(&local_sock))),
+                write_queue: BoundedIoWriteQueue::new(16, 64 * 1024),
+                ack_queue: ConcurrentQueue::unbounded(),
+                ack_wake: Notify::new(),
+                read_control: ReadControlHandle::new(ReadPolicy::AtMost(1472), false),
+                writer_exited: AtomicBool::new(false),
+                local_exit_draining: AtomicBool::new(false),
+                close_reason: Mutex::new(None),
+                close_wake: Notify::new(),
+                system: sys.internal_view(),
+            });
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let inner_prod = Arc::clone(&inner);
+            let prod = std::thread::spawn(move || {
+                let payload = Bytes::from_static(b"bug06-udp-stalled");
+                let _ = inner_prod
+                    .write_queue
+                    .try_push_or_return_with_after_ring_reserve_hook(
+                        OutboundDatagram {
+                            data: payload.clone(),
+                            target: Some(peer_addr),
+                        },
+                        payload.len(),
+                        move || {
+                            entered_tx.send(()).unwrap();
+                            let _ = release_rx.recv();
+                        },
+                    );
+            });
+
+            entered_rx.recv().unwrap();
+            assert!(!inner.write_queue.is_empty());
+            assert!(!inner.write_queue.has_ready_item());
+
+            let inner_drain = Arc::clone(&inner);
+            let sock_drain = Arc::clone(&local_sock);
+            let start = tokio::time::Instant::now();
+            let drain_task = tokio::spawn(async move {
+                let mut close_notified = std::pin::pin!(inner_drain.close_wake.notified());
+                close_notified.as_mut().enable();
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+                drain_udp_writes_on_shutdown(
+                    &inner_drain,
+                    &sock_drain,
+                    deadline,
+                    &mut close_notified,
+                )
+                .await;
+            });
+
+            // Deterministically verify the drain loop went to async sleep
+            // instead of busy-spinning on `!is_empty()`.
+            let dl_sleep = tokio::time::Instant::now() + Duration::from_secs(1);
+            while !inner.write_queue.is_writer_sleeping() {
+                assert!(
+                    tokio::time::Instant::now() < dl_sleep,
+                    "BUG-06 UDP: drain loop must sleep rather than busy-spin on reserved slot"
+                );
+                tokio::task::yield_now().await;
+            }
+
+            // Drain MUST return right at its 200ms deadline even though the
+            // producer is still blocked past `tail` CAS.
+            tokio::time::timeout(Duration::from_millis(800), drain_task)
+                .await
+                .expect("BUG-06 UDP: drain_udp_writes_on_shutdown exceeded deadline")
+                .unwrap();
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(150) && elapsed < Duration::from_millis(800),
+                "BUG-06 UDP: unexpected drain elapsed={elapsed:?}"
+            );
+
+            release_tx.send(()).unwrap();
+            prod.join().unwrap();
+            sys.shutdown().await.unwrap();
+        }
+
+        // 2. Wakeup & tail-datagram delivery when the preempted producer
+        //    resumes and publishes BEFORE the shutdown deadline.
+        {
+            let sys = ActorSystem::new(Default::default()).unwrap();
+            let peer_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let peer_addr = peer_sock.local_addr().unwrap();
+            let sink = sys.spawn_ready(NullUdpActor).await.unwrap();
+            let udp = UdpEndpoint::connect(
+                &sys,
+                "127.0.0.1:0".parse().unwrap(),
+                peer_addr,
+                UdpConfig::default(),
+                sink.recipient(),
+                |_| NullUdpProto::Event,
+            )
+            .await
+            .unwrap();
+
+            let payload = Bytes::from_static(b"bug06-udp-recovered-tail");
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let inner_prod = Arc::clone(&udp.inner);
+            let payload_prod = payload.clone();
+            let prod = std::thread::spawn(move || {
+                inner_prod
+                    .write_queue
+                    .try_push_or_return_with_after_ring_reserve_hook(
+                        OutboundDatagram {
+                            data: payload_prod.clone(),
+                            target: Some(peer_addr),
+                        },
+                        payload_prod.len(),
+                        move || {
+                            entered_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                        },
+                    )
+                    .map_err(|(e, _)| e)
+                    .unwrap();
+            });
+
+            entered_rx.recv().unwrap();
+            assert!(!udp.inner.write_queue.is_empty());
+            assert!(!udp.inner.write_queue.has_ready_item());
+
+            udp.inner.retire_writes_on_local_exit();
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !(udp.inner.write_queue.is_writes_retired()
+                && udp.inner.write_queue.is_writer_sleeping())
+            {
+                assert!(
+                    tokio::time::Instant::now() < dl,
+                    "BUG-06 UDP recovery: writer must sleep while slot is unpublished"
+                );
+                tokio::task::yield_now().await;
+            }
+
+            release_tx.send(()).unwrap();
+            prod.join().unwrap();
+
+            let mut buf = [0u8; 64];
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(3), peer_sock.recv_from(&mut buf))
+                    .await
+                    .expect("BUG-06 UDP recovery: peer timed out waiting for recovered datagram")
+                    .unwrap();
+            assert_eq!(&buf[..n], payload.as_ref());
+
+            drop(udp);
+            sys.shutdown().await.unwrap();
+        }
     }
 }

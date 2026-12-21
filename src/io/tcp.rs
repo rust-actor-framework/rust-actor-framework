@@ -1217,16 +1217,20 @@ async fn drain_tcp_writes_on_shutdown(
         }
         if batch.is_empty() {
             // `BUG-01`: Check `retired && enqueuers == 0` BEFORE re-checking
-            // queue emptiness so a producer that finished pushing and dropped
-            // its enqueue guard right after our empty `pop()` is never lost.
+            // queue readiness so a tail packet pushed right after our empty
+            // `pop()` is never lost.
             if inner.write_queue.is_retired_and_drained() {
                 break;
             }
-            if !inner.write_queue.is_empty() {
-                continue;
-            }
+            // `BUG-06`: Enforce shutdown `deadline` BEFORE any retry branch and
+            // check `has_ready_item()` (published head slot) instead of `!is_empty()`
+            // so a producer preempted after `BoundedMpmcRing` `tail` CAS never
+            // triggers a busy-spin that bypasses `deadline`.
             if tokio::time::Instant::now() >= deadline {
                 return;
+            }
+            if inner.write_queue.has_ready_item() {
+                continue;
             }
             let notified = inner.write_queue.writer_notified();
             tokio::pin!(notified);
@@ -1235,7 +1239,7 @@ async fn drain_tcp_writes_on_shutdown(
             if inner.write_queue.is_closed() {
                 return;
             }
-            if !inner.write_queue.is_empty() || inner.write_queue.is_retired_and_drained() {
+            if inner.write_queue.has_ready_item() || inner.write_queue.is_retired_and_drained() {
                 continue;
             }
             tokio::select! {
@@ -1608,7 +1612,7 @@ async fn run_tcp_writer_loop(
                 coalesce_buf = Vec::new();
             }
 
-            if !inner.write_queue.is_empty() && !inner.write_queue.is_closed() {
+            if inner.write_queue.has_ready_item() && !inner.write_queue.is_closed() {
                 if item_count >= WRITER_FLUSH_BATCH || batch_bytes >= WRITER_COALESCE_MAX_BYTES {
                     tokio::task::yield_now().await;
                 }
@@ -1715,7 +1719,7 @@ async fn run_tcp_writer_loop(
         {
             continue;
         }
-        if !inner.write_queue.is_empty() {
+        if inner.write_queue.has_ready_item() {
             continue;
         }
         if inner.write_queue.is_retired_and_drained() {
@@ -4341,6 +4345,191 @@ mod tests {
                 drop(handle);
                 sys.shutdown().await.unwrap();
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn bug06_tcp_drain_respects_deadline_without_spinning_on_reserved_mpmc_slot() {
+        use super::{
+            AcceptedConnParams, allocate_conn_id, create_tcp_conn_parts,
+            drain_tcp_writes_on_shutdown,
+        };
+        use std::sync::mpsc;
+        use tokio::io::AsyncReadExt;
+
+        // 1. Deadline enforcement with zero busy-spin while a producer is
+        //    preempted strictly after `BoundedMpmcRing` `tail` CAS and before `sequence.store`.
+        {
+            let sys = ActorSystem::new(Default::default()).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server_addr = listener.local_addr().unwrap();
+            let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+            let client_stream = tokio::net::TcpStream::connect(server_addr).await.unwrap();
+            let (_server_stream, _) = accept_task.await.unwrap();
+            let (_read_half, write_half) = client_stream.into_split();
+
+            let (inner, _writer, _rc) = create_tcp_conn_parts(
+                &sys,
+                allocate_conn_id(),
+                server_addr,
+                server_addr,
+                AcceptedConnParams::from_config(&TcpConnConfig::default()),
+            );
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let inner_prod = Arc::clone(&inner);
+            let prod = std::thread::spawn(move || {
+                let payload = Bytes::from_static(b"bug06-tcp-stalled");
+                let _ = inner_prod
+                    .write_queue
+                    .try_push_or_return_with_after_ring_reserve_hook(
+                        payload.clone(),
+                        payload.len(),
+                        move || {
+                            entered_tx.send(()).unwrap();
+                            let _ = release_rx.recv();
+                        },
+                    );
+            });
+
+            entered_rx.recv().unwrap();
+            assert!(!inner.write_queue.is_empty());
+            assert!(!inner.write_queue.has_ready_item());
+
+            let inner_drain = Arc::clone(&inner);
+            let start = tokio::time::Instant::now();
+            let drain_task = tokio::spawn(async move {
+                let mut write_half = super::IoWriteHalf::Plain(write_half);
+                let mut batch = Vec::new();
+                let mut coalesce_buf = Vec::new();
+                let mut server_close_wait = std::pin::pin!(std::future::pending::<()>());
+                let mut close_notified = std::pin::pin!(inner_drain.close_wake.notified());
+                close_notified.as_mut().enable();
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+                drain_tcp_writes_on_shutdown(
+                    &inner_drain,
+                    &mut write_half,
+                    &mut batch,
+                    &mut coalesce_buf,
+                    deadline,
+                    &mut server_close_wait,
+                    &mut close_notified,
+                )
+                .await;
+            });
+
+            // Deterministically verify `drain_tcp_writes_on_shutdown` entered async
+            // sleep instead of busy-spinning on `!is_empty()`.
+            let dl_sleep = tokio::time::Instant::now() + Duration::from_secs(1);
+            while !inner.write_queue.is_writer_sleeping() {
+                assert!(
+                    tokio::time::Instant::now() < dl_sleep,
+                    "BUG-06 TCP: drain loop must sleep rather than busy-spin on reserved slot"
+                );
+                tokio::task::yield_now().await;
+            }
+
+            // Drain MUST exit promptly at the 200ms deadline even while the
+            // producer remains blocked after `tail` CAS.
+            tokio::time::timeout(Duration::from_millis(800), drain_task)
+                .await
+                .expect("BUG-06 TCP: drain_tcp_writes_on_shutdown exceeded deadline")
+                .unwrap();
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(150) && elapsed < Duration::from_millis(800),
+                "BUG-06 TCP: unexpected drain elapsed={elapsed:?}"
+            );
+
+            release_tx.send(()).unwrap();
+            prod.join().unwrap();
+            sys.shutdown().await.unwrap();
+        }
+
+        // 2. Wakeup & tail-packet delivery when the preempted producer resumes
+        //    and publishes BEFORE the shutdown deadline on a real TCP loopback.
+        {
+            let sys = ActorSystem::new(Default::default()).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server_addr = listener.local_addr().unwrap();
+            let peer_task = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.unwrap();
+                buf
+            });
+
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let notify = Arc::new(Notify::new());
+            let sink = sys
+                .spawn_ready(CollectorActor {
+                    events,
+                    notify,
+                    slow_delay: None,
+                    dynamic_read: None,
+                    expecting_header: false,
+                })
+                .await
+                .unwrap();
+            let handle = TcpClient::connect(
+                &sys,
+                server_addr,
+                TcpConnConfig::default(),
+                sink.recipient::<IoMsg>(),
+                IoMsg,
+            )
+            .await
+            .unwrap();
+
+            let payload = Bytes::from_static(b"bug06-tcp-recovered-tail");
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let inner_prod = Arc::clone(&handle.writer.inner);
+            let payload_prod = payload.clone();
+            let prod = std::thread::spawn(move || {
+                inner_prod
+                    .write_queue
+                    .try_push_or_return_with_after_ring_reserve_hook(
+                        payload_prod.clone(),
+                        payload_prod.len(),
+                        move || {
+                            entered_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                        },
+                    )
+                    .unwrap();
+            });
+
+            entered_rx.recv().unwrap();
+            assert!(!handle.writer.inner.write_queue.is_empty());
+            assert!(!handle.writer.inner.write_queue.has_ready_item());
+
+            let sys_sd = sys.clone();
+            let shutdown_task = tokio::spawn(async move {
+                sys_sd.shutdown().await.unwrap();
+            });
+
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !(handle.writer.inner.write_queue.is_writes_retired()
+                && handle.writer.inner.write_queue.is_writer_sleeping())
+            {
+                assert!(
+                    tokio::time::Instant::now() < dl,
+                    "BUG-06 TCP recovery: writer must sleep while slot is unpublished"
+                );
+                tokio::task::yield_now().await;
+            }
+
+            release_tx.send(()).unwrap();
+            prod.join().unwrap();
+
+            let received = tokio::time::timeout(Duration::from_secs(5), peer_task)
+                .await
+                .expect("BUG-06 TCP recovery: peer timed out")
+                .unwrap();
+            assert_eq!(received.as_slice(), payload.as_ref());
+            shutdown_task.await.unwrap();
         }
     }
 }

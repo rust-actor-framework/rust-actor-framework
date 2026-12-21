@@ -109,6 +109,28 @@ impl<T> BoundedMpmcRing<T> {
         self.len() == 0
     }
 
+    /// Returns `true` iff the slot at the current consumer `head` has already
+    /// been published by its producer (`slot.sequence == (head + 1) & IDX_MASK`),
+    /// distinguishing immediately consumable items from slots merely reserved by
+    /// an in-flight producer between `tail` CAS and `sequence.store(Release)` (`BUG-06`).
+    #[inline]
+    pub fn has_ready_item(&self) -> bool {
+        let mut pos = self.head.load(Ordering::Acquire);
+        loop {
+            let slot = &self.buffer[pos & self.mask];
+            let seq = slot.sequence.load(Ordering::Acquire);
+            let expected = pos.wrapping_add(1) & IDX_MASK;
+            let diff = (seq.wrapping_sub(expected) << 1) as isize;
+            if diff == 0 {
+                return true;
+            } else if diff < 0 {
+                return false;
+            } else {
+                pos = self.head.load(Ordering::Acquire);
+            }
+        }
+    }
+
     /// Closes the ring buffer so future pushes return [`PushError::Closed`].
     #[inline]
     pub fn close(&self) {
@@ -128,6 +150,22 @@ impl<T> BoundedMpmcRing<T> {
     /// `Err(PushError::Full(item))` if the ring is full.
     #[inline]
     pub fn try_push(&self, item: T) -> Result<(), PushError<T>> {
+        self.try_push_impl(item, || {})
+    }
+
+    /// Test-only helper injecting a deterministic pause strictly AFTER winning
+    /// the `tail` CAS and BEFORE writing/publishing `slot.sequence` (`BUG-06`).
+    #[cfg(test)]
+    pub(crate) fn try_push_with_after_reserve_hook(
+        &self,
+        item: T,
+        after_reserve: impl FnOnce(),
+    ) -> Result<(), PushError<T>> {
+        self.try_push_impl(item, after_reserve)
+    }
+
+    #[inline]
+    fn try_push_impl(&self, item: T, after_reserve: impl FnOnce()) -> Result<(), PushError<T>> {
         let mut raw_tail = self.tail.load(Ordering::Acquire);
         loop {
             if (raw_tail & TAIL_CLOSED_BIT) != 0 {
@@ -145,6 +183,7 @@ impl<T> BoundedMpmcRing<T> {
                     Ordering::Acquire,
                 ) {
                     Ok(_) => {
+                        after_reserve();
                         // SAFETY: Winning the `tail` CAS when `seq == pos` grants
                         // exclusive write ownership of `slot.value` until we publish
                         // `(pos + 1) & IDX_MASK` with Release.
@@ -491,5 +530,42 @@ mod tests {
         // SAFETY: Exclusive single consumer.
         assert!(unsafe { ring.pop_single_consumer() }.is_none());
         assert_eq!(drops.load(Ordering::Relaxed), 25);
+    }
+
+    #[test]
+    fn bug06_has_ready_item_distinguishes_reserved_slot_from_published_item() {
+        use std::sync::{Arc, mpsc};
+
+        let ring = Arc::new(BoundedMpmcRing::<u64>::with_capacity(8));
+        assert!(ring.is_empty());
+        assert!(!ring.has_ready_item());
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let prod_ring = Arc::clone(&ring);
+        let prod = std::thread::spawn(move || {
+            prod_ring
+                .try_push_with_after_reserve_hook(99, || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+                .unwrap();
+        });
+
+        // Producer won `tail` CAS (`len() == 1`, `!is_empty()`) but has NOT yet
+        // stored `slot.sequence(Release)`: `try_pop()` is `None` AND `has_ready_item()` is `false`!
+        entered_rx.recv().unwrap();
+        assert!(!ring.is_empty());
+        assert!(!ring.has_ready_item());
+        assert_eq!(ring.try_pop(), None);
+
+        release_tx.send(()).unwrap();
+        prod.join().unwrap();
+
+        assert!(!ring.is_empty());
+        assert!(ring.has_ready_item());
+        assert_eq!(ring.try_pop(), Some(99));
+        assert!(!ring.has_ready_item());
+        assert!(ring.is_empty());
     }
 }

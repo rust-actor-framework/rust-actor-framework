@@ -640,6 +640,26 @@ impl<T> BoundedQueueStorage<T> {
         }
     }
 
+    #[cfg(test)]
+    fn try_push_with_after_ring_reserve_hook(
+        &self,
+        item: T,
+        after_reserve: impl FnOnce(),
+    ) -> Result<(), (SendError, T)> {
+        match self {
+            Self::Ring(ring) => match ring.try_push_with_after_reserve_hook(item, after_reserve) {
+                Ok(()) => Ok(()),
+                Err(LockfreePushError::Closed(v)) => Err((SendError::ProxyUnreachable, v)),
+                Err(LockfreePushError::Full(v)) => Err((SendError::WriteQueueFull, v)),
+            },
+            Self::Unbounded(q) => {
+                after_reserve();
+                q.push(item)
+                    .map_err(|e| (SendError::ProxyUnreachable, e.into_inner()))
+            }
+        }
+    }
+
     #[inline]
     fn try_pop(&self) -> Option<T> {
         match self {
@@ -653,6 +673,14 @@ impl<T> BoundedQueueStorage<T> {
         match self {
             Self::Ring(ring) => ring.is_empty(),
             Self::Unbounded(q) => q.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn has_ready_item(&self) -> bool {
+        match self {
+            Self::Ring(ring) => ring.has_ready_item(),
+            Self::Unbounded(q) => !q.is_empty(),
         }
     }
 
@@ -719,6 +747,13 @@ impl<T> LazyBoundedQueue<T> {
     #[inline]
     fn is_empty(&self) -> bool {
         self.storage.get().is_none_or(BoundedQueueStorage::is_empty)
+    }
+
+    #[inline]
+    fn has_ready_item(&self) -> bool {
+        self.storage
+            .get()
+            .is_some_and(BoundedQueueStorage::has_ready_item)
     }
 
     #[inline]
@@ -873,9 +908,19 @@ impl<T> BoundedIoWriteQueue<T> {
         (self.lifecycle_and_enq.0.load(Ordering::Acquire) & IO_RETIRED_BIT) != 0
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.queue.is_empty()
+    }
+
+    /// Returns `true` iff the underlying queue has an already-published head
+    /// item ready for immediate consumption (avoiding busy-spin when a producer
+    /// is preempted between `BoundedMpmcRing` `tail` CAS and `sequence.store`,
+    /// `BUG-06`).
+    #[inline]
+    pub(crate) fn has_ready_item(&self) -> bool {
+        self.queue.has_ready_item()
     }
 
     #[cfg(test)]
@@ -940,7 +985,14 @@ impl<T> BoundedIoWriteQueue<T> {
         item: T,
         byte_len: usize,
     ) -> Result<(), (SendError, T)> {
-        self.try_push_or_return_impl(item, byte_len, || {})
+        #[cfg(test)]
+        {
+            self.try_push_or_return_impl(item, byte_len, || {}, None)
+        }
+        #[cfg(not(test))]
+        {
+            self.try_push_or_return_impl(item, byte_len, || {})
+        }
     }
 
     #[cfg(test)]
@@ -950,7 +1002,17 @@ impl<T> BoundedIoWriteQueue<T> {
         byte_len: usize,
         before_push: impl FnOnce(),
     ) -> Result<(), (SendError, T)> {
-        self.try_push_or_return_impl(item, byte_len, before_push)
+        self.try_push_or_return_impl(item, byte_len, before_push, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_push_or_return_with_after_ring_reserve_hook(
+        &self,
+        item: T,
+        byte_len: usize,
+        after_reserve: impl FnOnce() + 'static,
+    ) -> Result<(), (SendError, T)> {
+        self.try_push_or_return_impl(item, byte_len, || {}, Some(Box::new(after_reserve)))
     }
 
     #[inline]
@@ -959,6 +1021,7 @@ impl<T> BoundedIoWriteQueue<T> {
         item: T,
         byte_len: usize,
         before_push: impl FnOnce(),
+        #[cfg(test)] after_ring_reserve: Option<Box<dyn FnOnce()>>,
     ) -> Result<(), (SendError, T)> {
         let Some(mut enq) = IoEnqueueGuard::try_enter(self) else {
             return Err((SendError::ProxyUnreachable, item));
@@ -1032,7 +1095,16 @@ impl<T> BoundedIoWriteQueue<T> {
 
         before_push();
 
-        if let Err((err, returned)) = storage.try_push(item) {
+        #[cfg(test)]
+        let push_res = if let Some(hook) = after_ring_reserve {
+            storage.try_push_with_after_ring_reserve_hook(item, hook)
+        } else {
+            storage.try_push(item)
+        };
+        #[cfg(not(test))]
+        let push_res = storage.try_push(item);
+
+        if let Err((err, returned)) = push_res {
             self.queued_items.0.fetch_sub(1, Ordering::Release);
             self.queued_bytes.0.fetch_sub(byte_len, Ordering::Release);
             std::sync::atomic::fence(Ordering::SeqCst);
@@ -1764,7 +1836,7 @@ mod r01_r02_backpressure_tests {
             tokio::pin!(n);
             n.as_mut().enable();
             let _guard = q.mark_writer_sleeping();
-            if !q.is_empty() || q.is_retired_and_drained() {
+            if q.has_ready_item() || q.is_retired_and_drained() {
                 continue;
             }
             tokio::time::timeout(Duration::from_secs(5), &mut n)
