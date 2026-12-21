@@ -1,6 +1,6 @@
 [package]
 name = "raf-flow"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -26,10 +26,10 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.1", default-features = false }
+raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.2", default-features = false }
 futures-core = "0.3"
 tokio = { version = "1", default-features = false, features = ["sync", "time"] }
 
 [dev-dependencies]
-raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.1", features = ["macros", "test-util"] }
+raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.2", features = ["macros", "test-util"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

@@ -1,4 +1,4 @@
-# `rust-actor-framework` (`raf` `v0.3.1`) Documentation
+# `rust-actor-framework` (`raf` `v0.3.2`) Documentation
 
 [Return to the repository home](../../README.md)
 

@@ -1,6 +1,6 @@
 [package]
 name = "raf-console"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -30,9 +30,9 @@ default = []
 remote = ["raf/remote"]
 
 [dependencies]
-raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.1", default-features = false, features = ["macros"] }
+raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.2", default-features = false, features = ["macros"] }
 tokio = { version = "1", default-features = false, features = ["net", "io-util", "time"] }
 
 [dev-dependencies]
-raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.1", features = ["macros", "test-util"] }
+raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.2", features = ["macros", "test-util"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }

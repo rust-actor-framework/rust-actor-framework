@@ -612,7 +612,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "raf-console"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "rust-actor-framework",
  "tokio",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "raf-flow"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "futures-core",
  "rust-actor-framework",
@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "raf-macros"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "raf-metrics-prometheus"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "log",
  "metrics",
@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "raf-patterns"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "rust-actor-framework",
  "tokio",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "raf-supervise"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "log",
  "rust-actor-framework",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "rust-actor-framework"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bytes",
  "concurrent-queue",

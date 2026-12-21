@@ -13,7 +13,7 @@ resolver = "3"
 
 [package]
 name = "rust-actor-framework"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -76,7 +76,7 @@ log = "0.4"
 getrandom = "0.2"
 # Locked winner of Stage B0 mailbox tournament (+35.1% geomean over handwritten CAF intrusive; zero unsafe in RAF)
 concurrent-queue = "2"
-raf-macros = { path = "./raf-macros", version = "=0.3.1", optional = true }
+raf-macros = { path = "./raf-macros", version = "=0.3.2", optional = true }
 
 serde = { version = "1", features = ["derive", "rc"], optional = true }
 wincode = { version = "0.6.3", features = ["derive", "bytes"], optional = true }

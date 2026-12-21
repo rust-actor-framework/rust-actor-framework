@@ -1,6 +1,6 @@
 [package]
 name = "raf-metrics-prometheus"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -22,14 +22,14 @@ exclude = [
 ]
 
 [dependencies]
-raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.1", default-features = false, features = ["metrics"] }
+raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.2", default-features = false, features = ["metrics"] }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.16", default-features = false }
 tokio = { version = "1", default-features = false, features = ["net", "io-util", "rt", "sync", "time"] }
 log = "0.4"
 
 [dev-dependencies]
-raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.1", features = ["macros", "remote", "metrics"] }
+raf = { package = "rust-actor-framework", path = "../..", version = "=0.3.2", features = ["macros", "remote", "metrics"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [package.metadata.docs.rs]

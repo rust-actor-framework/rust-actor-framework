@@ -2,7 +2,7 @@
 
 [Return to the repository home](../../README.md) · [User manual](../user/README.md) · [Roadmap](../../ROADMAP.md)
 
-These documents describe the public architecture and behavioral contracts of RAF `v0.3.1`. They are maintained separately from internal interviews, historical planning documents, and implementation-task logs.
+These documents describe the public architecture and behavioral contracts of RAF `v0.3.2`. They are maintained separately from internal interviews, historical planning documents, and implementation-task logs.
 
 The Rust API reference on [docs.rs](https://docs.rs/rust-actor-framework) is authoritative for exact generic bounds and method signatures. When an older design example differs from the current implementation, the implementation and its regression tests determine the actual behavior.
 

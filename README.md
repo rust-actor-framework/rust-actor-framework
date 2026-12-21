@@ -10,7 +10,7 @@
 [![MSRV](https://img.shields.io/badge/MSRV-1.100%2B-blue.svg)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg)](#safety-toolchain--license)
 
-**`rust-actor-framework` (`raf` `v0.3.1`)** is a statically typed actor framework inspired by the [C++ Actor Framework (CAF)](https://github.com/actor-framework/actor-framework), designed for low-latency and high-concurrency applications.
+**`rust-actor-framework` (`raf` `v0.3.2`)** is a statically typed actor framework inspired by the [C++ Actor Framework (CAF)](https://github.com/actor-framework/actor-framework), designed for low-latency and high-concurrency applications.
 
 RAF uses compile-time, strongly typed protocol macros to avoid per-message `Box<dyn Any>` boxing and per-request `oneshot` channels. It provides local concurrency, non-blocking TCP/UDP I/O brokers, BASP-inspired distributed communication with TLS/mTLS, multi-hop relay routing, rolling protocol upgrades, observability, and deterministic testing.
 
@@ -97,17 +97,17 @@ fn main() {
 | `serde-config` | No | Derives `serde::{Serialize, Deserialize}` for `ActorSystemConfig` and `BlockingOptions`. |
 | `test-util` | No | Enables `TestSystem`, `MockClock`, `Probe<P>`, and the single-step `TestActorHarness<A>`. |
 
-### Workspace & Official Companion Crates (`v0.3.1`)
+### Workspace & Official Companion Crates (`v0.3.2`)
 
 | Crate | Version | Safety Policy | Purpose |
 |---|---:|---|---|
-| `rust-actor-framework` (`raf`) | `0.3.1` | `#![deny(unsafe_code)]` with an audited allowlist | Actor microkernel, lock-free queues, and optional `io`, `remote`/`tls`, `metrics`, and `test-util` capabilities. |
-| [`raf-macros`](raf-macros/README.md) | `0.3.1` | `#![forbid(unsafe_code)]` | Compile-time `#[derive(Protocol)]` and `#[derive(WireCodec)]` procedural macros. |
-| [`raf-metrics-prometheus`](crates/raf-metrics-prometheus/README.md) | `0.3.1` | `#![forbid(unsafe_code)]` | Lightweight Prometheus `GET /metrics` export and Linux `/proc/self` process metrics without Axum or Hyper. |
-| [`raf-patterns`](crates/raf-patterns/README.md) | `0.3.1` | `#![forbid(unsafe_code)]` | Worker routing through `RoundRobinPool`, `RandomPool`, `ConsistentHashPool`, `ScatterGatherPool`, and backpressured `WorkPullingCoordinator`. |
-| [`raf-supervise`](crates/raf-supervise/README.md) | `0.3.1` | `#![forbid(unsafe_code)]` | OTP-style supervision trees (`OneForOne`, `OneForAll`, `RestForOne`), exponential-backoff `RestartPolicy`, and `await_all_actors_done`. |
-| [`raf-flow`](crates/raf-flow/README.md) | `0.3.1` | `#![forbid(unsafe_code)]` | Demand-driven backpressure pipelines through `SpscRing`, `futures-core::Stream`, and `Flow<T>::consume_on`. |
-| [`raf-console`](crates/raf-console/README.md) | `0.3.1` | `#![forbid(unsafe_code)]` | Lightweight runtime inspection through `ActorSystem::snapshot()` and `/metrics`, without a heavy TUI stack. |
+| `rust-actor-framework` (`raf`) | `0.3.2` | `#![deny(unsafe_code)]` with an audited allowlist | Actor microkernel, lock-free queues, and optional `io`, `remote`/`tls`, `metrics`, and `test-util` capabilities. |
+| [`raf-macros`](raf-macros/README.md) | `0.3.2` | `#![forbid(unsafe_code)]` | Compile-time `#[derive(Protocol)]` and `#[derive(WireCodec)]` procedural macros. |
+| [`raf-metrics-prometheus`](crates/raf-metrics-prometheus/README.md) | `0.3.2` | `#![forbid(unsafe_code)]` | Lightweight Prometheus `GET /metrics` export and Linux `/proc/self` process metrics without Axum or Hyper. |
+| [`raf-patterns`](crates/raf-patterns/README.md) | `0.3.2` | `#![forbid(unsafe_code)]` | Worker routing through `RoundRobinPool`, `RandomPool`, `ConsistentHashPool`, `ScatterGatherPool`, and backpressured `WorkPullingCoordinator`. |
+| [`raf-supervise`](crates/raf-supervise/README.md) | `0.3.2` | `#![forbid(unsafe_code)]` | OTP-style supervision trees (`OneForOne`, `OneForAll`, `RestForOne`), exponential-backoff `RestartPolicy`, and `await_all_actors_done`. |
+| [`raf-flow`](crates/raf-flow/README.md) | `0.3.2` | `#![forbid(unsafe_code)]` | Demand-driven backpressure pipelines through `SpscRing`, `futures-core::Stream`, and `Flow<T>::consume_on`. |
+| [`raf-console`](crates/raf-console/README.md) | `0.3.2` | `#![forbid(unsafe_code)]` | Lightweight runtime inspection through `ActorSystem::snapshot()` and `/metrics`, without a heavy TUI stack. |
 
 See [ROADMAP.md](ROADMAP.md) for planned QUIC transport, distributed streams, discovery, and multi-language bindings. Application-layer HTTP/SSE, WebSocket, and custom JSON codec integrations are demonstrated as examples rather than built into the core.
 

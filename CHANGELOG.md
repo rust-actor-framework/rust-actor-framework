@@ -9,6 +9,8 @@ Versions `0.1.0` and `0.2.0` were internal milestones. Version `0.3.0` was the f
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-21
+
 ### Added
 - Added complete `#[inline(always)]` `watch*` / `unwatch*` aliases mirroring `monitor*` / `demonitor*` across every endpoint (`Context`, `BlockingCtx`, `AsyncClient`, `ScopedActor`, `ActorCompanion`, and `Probe`): `watch`, `watch_urgent`, `unwatch`, `watch_node`, `unwatch_node`, `spawn_watched`, and `spawn_watched_with_options`.
 
@@ -80,6 +82,9 @@ Versions `0.1.0` and `0.2.0` were internal milestones. Version `0.3.0` was the f
   - Stamped monotonic `outbound_gen` ownership on `LinkSessionTable` edges and `ProxyControlBlock::links`, re-verifying ownership after `proxy.add_link` and rolling back strictly matching generations via `remove_link_if_gen`, eliminating orphaned proxy links and missing `ProxyUnwatch` under concurrent `LinkRemove(revoke_both)` / proxy termination while staying ABA-safe.
   - Reconciled `Multicaster<P>`'s shared dead-member tracking (`DeadTracker`) against in-flight `on_terminate` callbacks whose `detach_on_terminate()` returns `false`, preventing premature counter decrements from reporting `len() > 0` / `is_empty() == false` when zero live subscribers remain.
   - Added `ActorSystem::is_owned_local_actor` instance-identity validation in `ExportTable::validate_local_exportable` (invoked before `ensure_open` in `publish` / `publish_named`), `ActorSystem::{unpublish, unpublish_at}`, `ActorSystem::register`, and `EncodeCtx::resolve_wire_actor_ref`, preventing foreign actors from another `ActorSystem` sharing the same `NodeId` from opening listeners, publishing, serializing local exports, or unpublishing local actors.
+- Fixed two adjacent concurrency races across remote link wire ordering and bounded I/O shutdown draining with deterministic regression coverage:
+  - Serialized per-edge `LinkSessionTable` state transitions with outbound `LinkEstablish` / `LinkRemove` / `LinkExited` control-frame enqueue via 16-shard `wire_order` locks strictly outside `LinkSessionTable::state` and `RemoteManager::peers`, eliminating crossing bidirectional `unlink` + re-`link` windows where a stale `LinkEstablish` could overtake a compensating `LinkRemove(revoke_both = false)` and leave a one-sided remote zombie edge.
+  - Added `BoundedMpmcRing::has_ready_item()` (and `BoundedIoWriteQueue::has_ready_item()`) distinguishing published head slots from slots merely reserved between `tail` CAS and `sequence.store(Release)`, and checked shutdown `deadline` before any retry branch in TCP/UDP drain loops so preempted producers sleep until notified or `deadline` instead of busy-spinning past the 2-second grace window.
 
 ## [0.3.1] - 2026-12-19
 

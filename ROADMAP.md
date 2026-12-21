@@ -15,7 +15,7 @@ implementation tasks or commit to calendar dates.
 | Stage 0 | Design and project foundations | Complete | Requirements, architecture, wire contracts, and quality strategy |
 | Stage 1 | `0.1.x` | Completed internal milestone | Actor microkernel and distributed systems foundation |
 | Stage 2 | `0.2.0` | Completed internal milestone | Production lifecycle, actor primitives, I/O, and observability |
-| Stage 3 | `0.3.x` | **Current public release (`0.3.1`)** | Distributed routing, companion crates, wincode/raf_binary codecs, testing, examples, and documentation |
+| Stage 3 | `0.3.x` | **Current public release (`0.3.2`)** | Distributed routing, companion crates, wincode/raf_binary codecs, testing, examples, and documentation |
 | Stage 4 | `0.4.0` | Planned | QUIC, distributed streams, discovery, and cluster operations |
 | Stage 5 | `0.5.0` | Longer-term planning | C, C++, and Python bindings over the shared Rust core |
 
@@ -140,7 +140,7 @@ Stage 2 expanded the core runtime into a more complete application framework.
 
 ## Stage 3 — Initial Public Release
 
-**Current version: `0.3.1`**
+**Current version: `0.3.2`**
 
 Stage 3 is the first public GitHub and crates.io release.
 
