@@ -1243,6 +1243,20 @@ impl ActorSystem {
         self.inner.remote.close(self, endpoint)
     }
 
+    /// Returns `true` iff `actor` is a local actor handle owned by this exact
+    /// [`ActorSystem`] instance (rejecting both remote proxies and handles
+    /// spawned by a different [`ActorSystem`] instance that happens to share
+    /// the same [`NodeId`], `BUG-04`).
+    #[inline]
+    #[cfg(feature = "remote")]
+    pub(crate) fn is_owned_local_actor<P: Protocol>(&self, actor: &ActorRef<P>) -> bool {
+        actor.try_local_weak_header().is_some()
+            && actor.addr().node_id == self.node_id()
+            && actor
+                .owner_system()
+                .is_some_and(|owner| owner.identity_key() == self.identity_key())
+    }
+
     /// Exports `actor` as the default published actor on `listen` (auto-opening
     /// the listener if not already open; does not occupy the name table).
     #[cfg(feature = "remote")]
@@ -1255,6 +1269,12 @@ impl ActorSystem {
             return Err(ActorError::new(ErrorCode::ActorSystemShutdown));
         }
         self.register_protocol::<P>()?;
+        // Validate instance ownership and liveness strictly BEFORE `ensure_open`
+        // so foreign/remote/stopped actors never auto-open a listener (`BUG-04`).
+        self.inner
+            .remote
+            .export_table()
+            .validate_local_exportable(self, &actor)?;
         let endpoint = self.inner.remote.ensure_open(self, listen.into())?;
         self.inner
             .remote
@@ -1275,6 +1295,12 @@ impl ActorSystem {
             return Err(ActorError::new(ErrorCode::ActorSystemShutdown));
         }
         self.register_protocol::<P>()?;
+        // Validate instance ownership and liveness strictly BEFORE `ensure_open`
+        // so foreign/remote/stopped actors never auto-open a listener (`BUG-04`).
+        self.inner
+            .remote
+            .export_table()
+            .validate_local_exportable(self, &actor)?;
         let endpoint = self.inner.remote.ensure_open(self, listen.into())?;
         self.inner
             .remote
@@ -1287,7 +1313,7 @@ impl ActorSystem {
     /// and notifying remote watchers without stopping `actor`.
     #[cfg(feature = "remote")]
     pub fn unpublish<P: Protocol>(&self, actor: &ActorRef<P>) -> Result<(), ActorError> {
-        if actor.addr().node_id != self.node_id() {
+        if !self.is_owned_local_actor(actor) {
             return Err(ActorError::new(ErrorCode::ActorNotExported));
         }
         self.inner
@@ -1306,7 +1332,7 @@ impl ActorSystem {
         actor: &ActorRef<P>,
         endpoint: AdvertisedEndpoint,
     ) -> Result<(), ActorError> {
-        if actor.addr().node_id != self.node_id() {
+        if !self.is_owned_local_actor(actor) {
             return Err(ActorError::new(ErrorCode::ActorNotExported));
         }
         self.inner
@@ -1625,8 +1651,9 @@ impl ActorSystem {
             return Err(ActorError::new(ErrorCode::ActorSystemShutdown));
         }
         self.register_protocol::<P>()?;
-        if let Some(owner) = actor.owner_system()
-            && owner.identity_key() != self.identity_key()
+        if actor
+            .owner_system()
+            .is_none_or(|owner| owner.identity_key() != self.identity_key())
         {
             return Err(ActorError::with_message(
                 ErrorCode::InvalidArgument,

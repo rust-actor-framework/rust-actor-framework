@@ -878,9 +878,24 @@ impl<T> BoundedIoWriteQueue<T> {
         self.queue.is_empty()
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn has_active_enqueuers(&self) -> bool {
         (self.lifecycle_and_enq.0.load(Ordering::Acquire) & IO_ENQUEUERS_MASK) != 0
+    }
+
+    /// Returns `true` iff outbound writes are retired, zero producers remain
+    /// mid-enqueue, AND the underlying queue is empty (`BUG-01`).
+    ///
+    /// Checking `retired && enqueuers == 0` with `Acquire` STRICTLY BEFORE
+    /// `self.queue.is_empty()` establishes happens-before with every completed
+    /// producer's `IoEnqueueGuard::drop` (`AcqRel`) and guarantees no new
+    /// producer can enter afterward, eliminating tail-packet loss on graceful
+    /// TCP/UDP shutdown.
+    #[inline]
+    pub(crate) fn is_retired_and_drained(&self) -> bool {
+        let state = self.lifecycle_and_enq.0.load(Ordering::Acquire);
+        (state & IO_RETIRED_BIT) != 0 && (state & IO_ENQUEUERS_MASK) == 0 && self.queue.is_empty()
     }
 
     #[inline]
@@ -904,6 +919,12 @@ impl<T> BoundedIoWriteQueue<T> {
         WriterSleepGuard(self)
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_writer_sleeping(&self) -> bool {
+        (self.lifecycle_and_enq.0.load(Ordering::Acquire) & IO_WRITER_SLEEPING_BIT) != 0
+    }
+
     #[inline]
     pub(crate) fn retire_notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.retire_wake.notified()
@@ -918,6 +939,26 @@ impl<T> BoundedIoWriteQueue<T> {
         &self,
         item: T,
         byte_len: usize,
+    ) -> Result<(), (SendError, T)> {
+        self.try_push_or_return_impl(item, byte_len, || {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_push_or_return_with_before_push_hook(
+        &self,
+        item: T,
+        byte_len: usize,
+        before_push: impl FnOnce(),
+    ) -> Result<(), (SendError, T)> {
+        self.try_push_or_return_impl(item, byte_len, before_push)
+    }
+
+    #[inline]
+    fn try_push_or_return_impl(
+        &self,
+        item: T,
+        byte_len: usize,
+        before_push: impl FnOnce(),
     ) -> Result<(), (SendError, T)> {
         let Some(mut enq) = IoEnqueueGuard::try_enter(self) else {
             return Err((SendError::ProxyUnreachable, item));
@@ -988,6 +1029,8 @@ impl<T> BoundedIoWriteQueue<T> {
             self.space_waiters.notify_closed();
             return Err((SendError::ProxyUnreachable, item));
         }
+
+        before_push();
 
         if let Err((err, returned)) = storage.try_push(item) {
             self.queued_items.0.fetch_sub(1, Ordering::Release);
@@ -1721,7 +1764,7 @@ mod r01_r02_backpressure_tests {
             tokio::pin!(n);
             n.as_mut().enable();
             let _guard = q.mark_writer_sleeping();
-            if !q.is_empty() || (q.is_writes_retired() && !q.has_active_enqueuers()) {
+            if !q.is_empty() || q.is_retired_and_drained() {
                 continue;
             }
             tokio::time::timeout(Duration::from_secs(5), &mut n)
@@ -1730,5 +1773,51 @@ mod r01_r02_backpressure_tests {
         }
         prod.join().unwrap();
         assert_eq!(expected, total);
+    }
+
+    #[test]
+    fn bug01_is_retired_and_drained_requires_zero_enqueuers_before_empty_check() {
+        use std::sync::mpsc;
+
+        let q = Arc::new(BoundedIoWriteQueue::<u64>::new(8, 1024));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let q_prod = Arc::clone(&q);
+        let prod = std::thread::spawn(move || {
+            q_prod
+                .try_push_or_return_with_before_push_hook(42, 8, || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+                .unwrap();
+        });
+
+        // Producer acquired `IoEnqueueGuard` before `retire_writes()`, queue still empty.
+        entered_rx.recv().unwrap();
+        q.retire_writes();
+        assert!(q.is_writes_retired());
+        assert!(q.has_active_enqueuers());
+        assert!(q.is_empty());
+        assert!(
+            !q.is_retired_and_drained(),
+            "BUG-01: retired queue with an active in-flight enqueuer is NOT drained"
+        );
+
+        // Release producer: it pushes `42` and drops `IoEnqueueGuard` (enqueuers -> 0).
+        release_tx.send(()).unwrap();
+        prod.join().unwrap();
+
+        assert!(!q.has_active_enqueuers());
+        assert!(
+            !q.is_retired_and_drained(),
+            "BUG-01: retired queue with 0 enqueuers MUST still report not drained while item 42 is queued"
+        );
+        assert_eq!(q.pop(), Some(42));
+        q.release_budget(1, 8);
+        assert!(
+            q.is_retired_and_drained(),
+            "BUG-01: only after popping the tail item with retired=true && enqueuers=0 is queue drained"
+        );
     }
 }

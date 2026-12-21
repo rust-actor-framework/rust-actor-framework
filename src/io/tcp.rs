@@ -1216,8 +1216,14 @@ async fn drain_tcp_writes_on_shutdown(
             }
         }
         if batch.is_empty() {
-            if !inner.write_queue.has_active_enqueuers() {
+            // `BUG-01`: Check `retired && enqueuers == 0` BEFORE re-checking
+            // queue emptiness so a producer that finished pushing and dropped
+            // its enqueue guard right after our empty `pop()` is never lost.
+            if inner.write_queue.is_retired_and_drained() {
                 break;
+            }
+            if !inner.write_queue.is_empty() {
+                continue;
             }
             if tokio::time::Instant::now() >= deadline {
                 return;
@@ -1229,7 +1235,7 @@ async fn drain_tcp_writes_on_shutdown(
             if inner.write_queue.is_closed() {
                 return;
             }
-            if !inner.write_queue.is_empty() || !inner.write_queue.has_active_enqueuers() {
+            if !inner.write_queue.is_empty() || inner.write_queue.is_retired_and_drained() {
                 continue;
             }
             tokio::select! {
@@ -1664,10 +1670,7 @@ async fn run_tcp_writer_loop(
             inner.write_queue.close();
             return;
         }
-        if inner.write_queue.is_writes_retired()
-            && inner.write_queue.is_empty()
-            && !inner.write_queue.has_active_enqueuers()
-        {
+        if inner.write_queue.is_retired_and_drained() {
             // Half-close write retirement: all queued and in-flight enqueuing
             // bytes have been flushed -> emit bounded TCP FIN / TLS close_notify.
             bounded_graceful_shutdown_write(
@@ -1715,7 +1718,7 @@ async fn run_tcp_writer_loop(
         if !inner.write_queue.is_empty() {
             continue;
         }
-        if inner.write_queue.is_writes_retired() && !inner.write_queue.has_active_enqueuers() {
+        if inner.write_queue.is_retired_and_drained() {
             continue;
         }
 
@@ -4221,5 +4224,123 @@ mod tests {
         );
 
         sys.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bug01_tcp_graceful_close_flushes_in_flight_tail_packet_under_enqueue_race() {
+        use std::sync::mpsc;
+        use tokio::io::AsyncReadExt;
+
+        // Exercise BOTH graceful close paths on real TCP loopback:
+        // (1) half-close `shutdown_write()` (`run_tcp_writer_loop` exit), and
+        // (2) `ActorSystem::shutdown()` (`drain_tcp_writes_on_shutdown`).
+        for use_system_shutdown in [false, true] {
+            let sys = ActorSystem::new(Default::default()).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server_addr = listener.local_addr().unwrap();
+
+            let peer_task = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.unwrap();
+                buf
+            });
+
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let notify = Arc::new(Notify::new());
+            let sink = sys
+                .spawn_ready(CollectorActor {
+                    events,
+                    notify,
+                    slow_delay: None,
+                    dynamic_read: None,
+                    expecting_header: false,
+                })
+                .await
+                .unwrap();
+            let handle = TcpClient::connect(
+                &sys,
+                server_addr,
+                TcpConnConfig::default(),
+                sink.recipient::<IoMsg>(),
+                IoMsg,
+            )
+            .await
+            .unwrap();
+
+            let payload = Bytes::from_static(b"bug01-tcp-tail-payload");
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let inner_prod = Arc::clone(&handle.writer.inner);
+            let payload_prod = payload.clone();
+            let prod = std::thread::spawn(move || {
+                inner_prod
+                    .write_queue
+                    .try_push_or_return_with_before_push_hook(
+                        payload_prod.clone(),
+                        payload_prod.len(),
+                        || {
+                            entered_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                        },
+                    )
+                    .unwrap();
+            });
+
+            // Deterministic synchronization: wait until the producer holds
+            // `IoEnqueueGuard` while the queue is still empty.
+            entered_rx.recv().unwrap();
+            assert!(handle.writer.inner.write_queue.has_active_enqueuers());
+            assert!(handle.writer.inner.write_queue.is_empty());
+
+            // Initiate graceful close while the producer is paused mid-enqueue.
+            let shutdown_task = if use_system_shutdown {
+                let sys_sd = sys.clone();
+                Some(tokio::spawn(async move {
+                    sys_sd.shutdown().await.unwrap();
+                }))
+            } else {
+                handle.writer.shutdown_write();
+                None
+            };
+
+            // Deterministically confirm the TCP writer retired writes, observed
+            // an empty queue + active enqueuer, did NOT exit early, and armed sleep.
+            let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+            while !(handle.writer.inner.write_queue.is_writes_retired()
+                && handle.writer.inner.write_queue.is_writer_sleeping())
+            {
+                assert!(
+                    tokio::time::Instant::now() < dl,
+                    "BUG-01 TCP (sys_shutdown={use_system_shutdown}): writer exited prematurely or failed to arm sleep while enqueuer was active"
+                );
+                assert!(
+                    !handle.writer.inner.write_queue.is_closed(),
+                    "BUG-01 TCP (sys_shutdown={use_system_shutdown}): writer closed queue before active enqueuer finished"
+                );
+                tokio::task::yield_now().await;
+            }
+
+            // Release producer: pushes tail bytes and drops `IoEnqueueGuard` -> wakes writer.
+            release_tx.send(()).unwrap();
+            prod.join().unwrap();
+
+            let received = tokio::time::timeout(Duration::from_secs(5), peer_task)
+                .await
+                .expect("peer read timed out")
+                .unwrap();
+            assert_eq!(
+                received.as_slice(),
+                payload.as_ref(),
+                "BUG-01 TCP (sys_shutdown={use_system_shutdown}): peer must receive the tail packet"
+            );
+
+            if let Some(t) = shutdown_task {
+                t.await.unwrap();
+            } else {
+                drop(handle);
+                sys.shutdown().await.unwrap();
+            }
+        }
     }
 }

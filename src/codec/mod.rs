@@ -864,6 +864,14 @@ impl<'a> EncodeCtx<'a> {
         }
         let addr = actor.addr();
         if addr.node_id == self.sys.node_id() {
+            if !self.sys.is_owned_local_actor(actor) {
+                return Err(ActorError::with_message(
+                    ErrorCode::SerializationFailed,
+                    format!(
+                        "cannot serialize local ActorRef {addr} owned by a different ActorSystem"
+                    ),
+                ));
+            }
             self.sys
                 .remote_manager()
                 .export_table()

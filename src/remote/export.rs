@@ -689,15 +689,16 @@ impl ExportTable {
         }
     }
 
-    fn validate_local_exportable<P: RemoteProtocol>(
+    pub(crate) fn validate_local_exportable<P: RemoteProtocol>(
         &self,
+        sys: &ActorSystem,
         actor: &ActorRef<P>,
     ) -> Result<(), ActorError> {
-        if actor.addr().node_id != self.local_node {
+        if !sys.is_owned_local_actor(actor) {
             return Err(ActorError::with_message(
                 ErrorCode::InvalidArgument,
                 format!(
-                    "cannot publish remote actor {} on local node {}",
+                    "cannot publish actor {} not owned by local ActorSystem on node {}",
                     actor.addr(),
                     self.local_node
                 ),
@@ -816,7 +817,7 @@ impl ExportTable {
                 "require_application_id_on_open is enabled: refusing to publish actor with ApplicationId::DEFAULT (0)",
             ));
         }
-        self.validate_local_exportable(&actor)?;
+        self.validate_local_exportable(sys, &actor)?;
         sys.register_protocol::<P>()?;
         let actor_id = actor.addr().actor_id;
 
@@ -900,7 +901,7 @@ impl ExportTable {
                 "require_application_id_on_open is enabled: refusing to publish actor with ApplicationId::DEFAULT (0)",
             ));
         }
-        self.validate_local_exportable(&actor)?;
+        self.validate_local_exportable(sys, &actor)?;
         sys.register_protocol::<P>()?;
         let actor_id = actor.addr().actor_id;
 
@@ -988,7 +989,7 @@ impl ExportTable {
         if sys.is_shutting_down() {
             return Err(ActorError::new(ErrorCode::ActorSystemShutdown));
         }
-        self.validate_local_exportable(&actor)?;
+        self.validate_local_exportable(sys, &actor)?;
         sys.register_protocol::<P>()?;
         let actor_id = actor.addr().actor_id;
 
@@ -2871,5 +2872,114 @@ mod tests {
         assert!(exports.resolve_inbound_target(id1, next_gen).is_ok());
 
         srv.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bug04_same_node_id_cross_system_publish_and_unpublish_are_isolated() {
+        // Two independent ActorSystems configured with the EXACT SAME `NodeId`
+        // but distinct `InstanceNonce`s.
+        let sys_a = sys_node(404, 4041);
+        let sys_b = sys_node(404, 4042);
+
+        let actor_a = sys_a.spawn_ready(CalcActor).await.unwrap();
+        let actor_b = sys_b.spawn_ready(CalcActor).await.unwrap();
+        assert_eq!(
+            actor_a.addr(),
+            actor_b.addr(),
+            "both systems start with the same NodeId and first user ActorId"
+        );
+
+        // 1. `sys_a.publish(actor_b, ...)` MUST fail with `InvalidArgument`
+        //    AND MUST NOT auto-open any listener on `sys_a`!
+        let err_pub = sys_a
+            .publish(
+                actor_b.clone(),
+                ListenConfig::tcp("127.0.0.1:0".parse().unwrap()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_pub.code, ErrorCode::InvalidArgument);
+        assert!(
+            sys_a.remote_manager().snapshot_remote().0.is_empty(),
+            "BUG-04: failed foreign publish must not auto-open a listener"
+        );
+
+        // 2. `sys_a.publish_named("foreign", actor_b, ...)` MUST fail with
+        //    `InvalidArgument`, auto-open 0 listeners, and leave NameTable clean!
+        let err_pub_named = sys_a
+            .publish_named(
+                "foreign",
+                actor_b.clone(),
+                ListenConfig::tcp("127.0.0.1:0".parse().unwrap()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_pub_named.code, ErrorCode::InvalidArgument);
+        assert!(
+            sys_a.remote_manager().snapshot_remote().0.is_empty(),
+            "BUG-04: failed foreign publish_named must not auto-open a listener"
+        );
+        assert!(sys_a.lookup::<CalcV1>("foreign").unwrap().is_none());
+
+        // 3. `sys_a.register("foreign_reg", actor_b)` MUST fail with `InvalidArgument`.
+        assert_eq!(
+            sys_a
+                .register("foreign_reg", actor_b.clone())
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        // 4. Legitimately publish `actor_a` on `sys_a` (default + named).
+        let ep_a = sys_a
+            .publish(
+                actor_a.clone(),
+                ListenConfig::tcp("127.0.0.1:0".parse().unwrap()),
+            )
+            .await
+            .unwrap();
+        sys_a
+            .publish_named("local_svc", actor_a.clone(), ep_a)
+            .await
+            .unwrap();
+        let exports_a = sys_a.remote_manager().export_table();
+        assert_eq!(exports_a.active_binding_count(actor_a.addr().actor_id), 2);
+
+        // 5. Foreign handle `actor_b` (sharing `actor_a`'s exact `ActorAddr`!)
+        //    MUST NOT be able to `unpublish` or `unpublish_at` `actor_a` on `sys_a`!
+        assert_eq!(
+            sys_a.unpublish(&actor_b).unwrap_err().code,
+            ErrorCode::ActorNotExported
+        );
+        assert_eq!(
+            sys_a.unpublish_at(&actor_b, ep_a).unwrap_err().code,
+            ErrorCode::ActorNotExported
+        );
+        assert_eq!(
+            exports_a.active_binding_count(actor_a.addr().actor_id),
+            2,
+            "BUG-04: foreign unpublish/unpublish_at must not affect sys_a's local actor"
+        );
+        assert!(
+            exports_a
+                .resolve_inbound_target(actor_a.addr().actor_id, ExportGeneration::INITIAL)
+                .is_ok()
+        );
+
+        // 6. Serializing `actor_b` on `sys_a` MUST fail instead of resolving
+        //    `actor_a`'s export metadata!
+        let enc_ctx = crate::codec::EncodeCtx::new(&sys_a);
+        assert_eq!(
+            enc_ctx.resolve_wire_actor_ref(&actor_b).unwrap_err().code,
+            ErrorCode::SerializationFailed
+        );
+        assert!(enc_ctx.resolve_wire_actor_ref(&actor_a).is_ok());
+
+        // 7. Legitimate owner handle `actor_a` unpublishes cleanly.
+        sys_a.unpublish(&actor_a).unwrap();
+        assert_eq!(exports_a.active_binding_count(actor_a.addr().actor_id), 0);
+
+        sys_a.shutdown().await.unwrap();
+        sys_b.shutdown().await.unwrap();
     }
 }

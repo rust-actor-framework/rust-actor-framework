@@ -163,8 +163,9 @@ struct ProxyState {
     watch_sent: bool,
     unwatch_sent: bool,
     monitors: HashMap<MonitorId, ProxyMonitorEntry>,
-    #[allow(dead_code)]
-    links: HashSet<ActorAddr>,
+    /// Active local actors linked to this remote proxy mapped to their latest
+    /// `LinkSessionTable` outbound generation (`BUG-02` ABA-safe ownership).
+    links: HashMap<ActorAddr, u64>,
     on_terminate: Vec<(AttachmentId, ProxyTerminateFn)>,
 }
 
@@ -403,16 +404,25 @@ impl ProxyControlBlock {
         }
     }
 
-    /// Records a local actor linked to this remote proxy so `ProxyUnwatch`
-    /// never fires while any link remains active. Returns `Some(reason)` if
-    /// the proxy is already closed.
-    pub(crate) fn add_link(&self, local_addr: ActorAddr) -> Option<ExitReason> {
+    /// Records a local actor linked to this remote proxy at `outbound_gen` so
+    /// `ProxyUnwatch` never fires while any link remains active. Uses monotonic
+    /// generation update so a stale concurrent `establish_outbound` can never
+    /// downgrade a newer generation (`BUG-02`). Returns `Some(reason)` if the
+    /// proxy is already closed.
+    pub(crate) fn add_link(&self, local_addr: ActorAddr, outbound_gen: u64) -> Option<ExitReason> {
         let (closed, deferred) = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if let ProxyConnState::Closed(ref r) = st.conn {
                 (Some(r.clone()), None)
             } else {
-                st.links.insert(local_addr);
+                st.links
+                    .entry(local_addr)
+                    .and_modify(|cur| {
+                        if outbound_gen > *cur {
+                            *cur = outbound_gen;
+                        }
+                    })
+                    .or_insert(outbound_gen);
                 (None, self.ensure_watch_sent_locked(&mut st))
             }
         };
@@ -420,16 +430,32 @@ impl ProxyControlBlock {
         closed
     }
 
-    /// Removes a local actor link from this proxy and runs `ProxyUnwatch` GC
-    /// if `strong_refs + monitors + links` reached `0`.
-    pub(crate) fn remove_link(&self, local_addr: ActorAddr) {
+    /// Removes `local_addr`'s link entry ONLY if its recorded generation matches
+    /// `outbound_gen`, then runs `ProxyUnwatch` GC if `strong_refs + monitors +
+    /// links` reached `0` (`BUG-02`).
+    pub(crate) fn remove_link_if_gen(&self, local_addr: ActorAddr, outbound_gen: u64) {
         let removed = {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            st.links.remove(&local_addr)
+            if st.links.get(&local_addr).copied() == Some(outbound_gen) {
+                st.links.remove(&local_addr);
+                true
+            } else {
+                false
+            }
         };
         if removed {
             self.maybe_unwatch_and_gc();
         }
+    }
+
+    /// Returns the number of local actors currently registered in `pcb.links` (for tests).
+    #[cfg(test)]
+    pub(crate) fn link_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .links
+            .len()
     }
 
     /// Sends a pre-encoded business frame (`OneWay` or `Request`) over the
@@ -3306,7 +3332,7 @@ impl ProxyRegistry {
                     watch_sent: true,
                     unwatch_sent: false,
                     monitors: HashMap::new(),
-                    links: HashSet::new(),
+                    links: HashMap::new(),
                     on_terminate: Vec::new(),
                 }),
             }
@@ -3440,7 +3466,7 @@ impl ProxyRegistry {
                     watch_sent: false,
                     unwatch_sent: false,
                     monitors: HashMap::new(),
-                    links: HashSet::new(),
+                    links: HashMap::new(),
                     on_terminate: Vec::new(),
                 }),
             }
@@ -3691,7 +3717,7 @@ impl ProxyRegistry {
                     watch_sent: true,
                     unwatch_sent: false,
                     monitors: HashMap::new(),
-                    links: HashSet::new(),
+                    links: HashMap::new(),
                     on_terminate: Vec::new(),
                 }),
             }
@@ -3731,7 +3757,7 @@ impl ProxyRegistry {
                     watch_sent: false,
                     unwatch_sent: true,
                     monitors: HashMap::new(),
-                    links: HashSet::new(),
+                    links: HashMap::new(),
                     on_terminate: Vec::new(),
                 }),
             }

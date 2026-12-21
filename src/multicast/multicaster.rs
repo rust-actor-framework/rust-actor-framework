@@ -11,9 +11,9 @@
 //! - Zero-clone fan-out via `Payload::Shared(Arc<P>)` and zero-allocation
 //!   [`BroadcastReport`].
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::actor::{Actor, ActorRef, Context};
 use crate::blocking::{BlockingActor, BlockingCtx};
@@ -42,9 +42,76 @@ pub struct BroadcastReport {
 }
 
 struct MemberSlot<P: Protocol> {
+    slot_id: u64,
     addr: ActorAddr,
     actor: ActorRef<P>,
     attachment_id: AttachmentId,
+}
+
+#[derive(Default)]
+struct DeadTrackerSync {
+    /// Slots whose `on_terminate` callback already incremented `dead_count`
+    /// and have not yet been removed from `Multicaster::members`.
+    fired_unclaimed: HashSet<u64>,
+    /// Slots removed from `Multicaster::members` after `detach_on_terminate`
+    /// returned `false` while their `on_terminate` callback was still in flight.
+    /// When that callback executes, it consumes its entry here instead of
+    /// incrementing `dead_count` (`BUG-03`).
+    cancelled_in_flight: HashSet<u64>,
+}
+
+/// Shared dead-subscriber tracker preserving `GP1`'s zero per-member allocation
+/// and lock-free `len()` / `is_empty()` / `push()` hot paths while closing the
+/// in-flight `detach_on_terminate() == false` counter race (`BUG-03`).
+struct DeadTracker {
+    dead_count: AtomicUsize,
+    sync: Mutex<DeadTrackerSync>,
+}
+
+impl DeadTracker {
+    fn new() -> Self {
+        Self {
+            dead_count: AtomicUsize::new(0),
+            sync: Mutex::new(DeadTrackerSync::default()),
+        }
+    }
+
+    fn on_member_terminated(&self, slot_id: u64) {
+        let mut st = self.sync.lock().unwrap_or_else(|p| p.into_inner());
+        if st.cancelled_in_flight.remove(&slot_id) {
+            return;
+        }
+        if st.fired_unclaimed.insert(slot_id) {
+            self.dead_count.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn on_undetached_slot_removed(&self, slot_id: u64) {
+        let mut st = self.sync.lock().unwrap_or_else(|p| p.into_inner());
+        if st.fired_unclaimed.remove(&slot_id) {
+            self.dead_count.fetch_sub(1, Ordering::Release);
+        } else {
+            st.cancelled_in_flight.insert(slot_id);
+        }
+    }
+
+    #[inline]
+    fn dead_count(&self) -> usize {
+        self.dead_count.load(Ordering::Acquire)
+    }
+
+    fn maybe_shrink(&self) {
+        if self.dead_count.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let mut st = self.sync.lock().unwrap_or_else(|p| p.into_inner());
+        if st.fired_unclaimed.is_empty() && st.fired_unclaimed.capacity() > 64 {
+            st.fired_unclaimed.shrink_to_fit();
+        }
+        if st.cancelled_in_flight.is_empty() && st.cancelled_in_flight.capacity() > 64 {
+            st.cancelled_in_flight.shrink_to_fit();
+        }
+    }
 }
 
 /// Subscriber count threshold above which `Multicaster` lazily builds an
@@ -65,12 +132,15 @@ const INDEX_DEMOTE_THRESHOLD: usize = INDEX_PROMOTE_THRESHOLD / 2;
 pub struct Multicaster<P: Protocol> {
     members: Vec<MemberSlot<P>>,
     index: Option<HashMap<ActorAddr, usize>>,
-    /// Lazily allocated single shared counter incremented by each member's
-    /// `attach_on_terminate` callback and decremented whenever a slot whose
-    /// callback already drained is removed. Eliminates per-member
+    next_slot_id: u64,
+    /// Lazily allocated single shared dead-member tracker updated by each
+    /// member's `attach_on_terminate` callback and reconciled whenever a slot
+    /// whose callback could not be detached is removed. Eliminates per-member
     /// `Arc<AtomicBool>` allocations and pointer chasing during fan-out while
-    /// keeping `len()` / `is_empty()` strictly `O(1)` and `new()` `const fn` (`GP1`).
-    dead_count: Option<Arc<AtomicIsize>>,
+    /// keeping `len()` / `is_empty()` strictly `O(1)` lock-free, `new()`
+    /// `const fn` (`GP1`), and immune to premature decrements when a callback
+    /// is already in flight (`BUG-03`).
+    dead_tracker: Option<Arc<DeadTracker>>,
 }
 
 impl<P: Protocol> Multicaster<P> {
@@ -80,7 +150,8 @@ impl<P: Protocol> Multicaster<P> {
         Self {
             members: Vec::new(),
             index: None,
-            dead_count: None,
+            next_slot_id: 1,
+            dead_tracker: None,
         }
     }
 
@@ -107,14 +178,14 @@ impl<P: Protocol> Multicaster<P> {
     }
 
     /// Removes `members[pos]`, revokes its termination hook, and reconciles
-    /// `dead_count` if the callback had already been drained by termination.
+    /// `dead_tracker` if the callback had already been drained by termination.
     /// Returns `true` if the hook was still live and revoked cleanly.
     #[inline]
     fn remove_slot_and_detach(&mut self, pos: usize) -> (MemberSlot<P>, bool) {
         let removed = self.swap_remove_slot(pos);
         let was_detached = removed.actor.detach_on_terminate(removed.attachment_id);
-        if !was_detached && let Some(ref dc) = self.dead_count {
-            dc.fetch_sub(1, Ordering::AcqRel);
+        if !was_detached && let Some(ref tracker) = self.dead_tracker {
+            tracker.on_undetached_slot_removed(removed.slot_id);
         }
         (removed, was_detached)
     }
@@ -132,6 +203,9 @@ impl<P: Protocol> Multicaster<P> {
     /// Reclaims over-allocated `members` / `index` capacity after bulk removal
     /// with hysteresis to avoid allocation oscillation (`GP4`).
     fn maybe_shrink(&mut self) {
+        if let Some(ref tracker) = self.dead_tracker {
+            tracker.maybe_shrink();
+        }
         let len = self.members.len();
         if len == 0 {
             self.index = None;
@@ -172,31 +246,34 @@ impl<P: Protocol> Multicaster<P> {
             let _ = self.remove_slot_and_detach(pos);
         }
 
-        let dc = Arc::clone(
-            self.dead_count
-                .get_or_insert_with(|| Arc::new(AtomicIsize::new(0))),
+        let slot_id = self.next_slot_id;
+        self.next_slot_id = self.next_slot_id.wrapping_add(1).max(1);
+        let tracker = Arc::clone(
+            self.dead_tracker
+                .get_or_insert_with(|| Arc::new(DeadTracker::new())),
         );
-        let dc_for_cb = Arc::clone(&dc);
+        let tracker_for_cb = Arc::clone(&tracker);
         let attachment_id = member.attach_on_terminate(move |_| {
-            dc_for_cb.fetch_add(1, Ordering::Release);
+            tracker_for_cb.on_member_terminated(slot_id);
         });
         if attachment_id.is_none() {
             // `attach_on_terminate` ran the callback synchronously before
-            // returning `AttachmentId::NONE`; undo the +1 increment.
-            dc.fetch_sub(1, Ordering::AcqRel);
+            // returning `AttachmentId::NONE`; reclaim the recorded slot.
+            tracker.on_undetached_slot_removed(slot_id);
             return false;
         }
         // Reject actors that entered `on_exit` (`CLOSED_BIT` set) concurrently
         // right before `attach_on_terminate` (`G1`).
         if member.is_closed() {
             if !member.detach_on_terminate(attachment_id) {
-                dc.fetch_sub(1, Ordering::AcqRel);
+                tracker.on_undetached_slot_removed(slot_id);
             }
             return false;
         }
 
         let new_idx = self.members.len();
         self.members.push(MemberSlot {
+            slot_id,
             addr,
             actor: member,
             attachment_id,
@@ -247,9 +324,9 @@ impl<P: Protocol> Multicaster<P> {
     #[inline]
     pub fn len(&self) -> usize {
         let dead = self
-            .dead_count
+            .dead_tracker
             .as_ref()
-            .map_or(0usize, |c| c.load(Ordering::Acquire).max(0) as usize);
+            .map_or(0usize, |t| t.dead_count());
         self.members.len().saturating_sub(dead)
     }
 
@@ -458,9 +535,9 @@ impl<P: Protocol> Multicaster<P> {
         // `push_envelope` / `encode_broadcast_body` / `send_preencoded_one_way`
         // still detects it immediately and evicts the slot cleanly.
         let has_dead = self
-            .dead_count
+            .dead_tracker
             .as_ref()
-            .is_some_and(|c| c.load(Ordering::Acquire) > 0);
+            .is_some_and(|t| t.dead_count() > 0);
         let mut msg = Some(msg);
         let mut i = 0;
         while i < self.members.len() {
@@ -703,12 +780,7 @@ mod tests {
         assert!(!mc.unsubscribe(addr2));
         assert_eq!(hdr2.on_terminate_len(), 0);
         assert_eq!(mc.len(), 0);
-        assert_eq!(
-            mc.dead_count
-                .as_ref()
-                .map_or(0, |c| c.load(Ordering::Acquire)),
-            0
-        );
+        assert_eq!(mc.dead_tracker.as_ref().map_or(0, |t| t.dead_count()), 0);
     }
 
     #[test]
@@ -746,12 +818,7 @@ mod tests {
         assert_eq!(mc.members.len(), 6);
         assert!(mc.index.is_none());
         assert!(mc.members.capacity() <= 64);
-        assert_eq!(
-            mc.dead_count
-                .as_ref()
-                .map_or(0, |c| c.load(Ordering::Acquire)),
-            0
-        );
+        assert_eq!(mc.dead_tracker.as_ref().map_or(0, |t| t.dead_count()), 0);
 
         let report = mc.push(Arc::new(McProto::Tick));
         assert_eq!(report.accepted, 6);
@@ -772,5 +839,103 @@ mod tests {
             1,
             "GP5: final local subscriber must receive original Arc without extra clone"
         );
+    }
+
+    #[test]
+    fn bug03_shared_dead_tracker_handles_in_flight_terminate_callback_without_underflow() {
+        use std::sync::mpsc;
+
+        // Exercise BOTH `unsubscribe()` and `prune()` while subscriber A is
+        // already dead (`dead_count == 1`) and subscriber B has already passed
+        // `attachments.take()` inside `notify_terminated` (so `detach_on_terminate`
+        // returns `false`) but has NOT yet executed `Multicaster`'s callback.
+        for use_prune in [false, true] {
+            let mut mc = Multicaster::<McProto>::new();
+
+            let addr_a = ActorAddr::new(NodeId(1), ActorId(401));
+            let (strong_a, anchor_a) =
+                HostAnchor::<McProto, ()>::allocate(addr_a, None, WakeSlot::new_async(), ());
+            let sub_a = ActorRef::from_local(strong_a);
+
+            let addr_b = ActorAddr::new(NodeId(1), ActorId(402));
+            let (strong_b, anchor_b) =
+                HostAnchor::<McProto, ()>::allocate(addr_b, None, WakeSlot::new_async(), ());
+            let sub_b = ActorRef::from_local(strong_b);
+
+            assert!(mc.subscribe(sub_a));
+
+            // Install a deterministic barrier callback BEFORE subscribing `sub_b`
+            // so `notify_terminated` drains BOTH callbacks atomically and blocks
+            // strictly before `Multicaster`'s callback executes!
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let _barrier_id = sub_b.attach_on_terminate(move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            assert!(mc.subscribe(sub_b));
+            assert_eq!(mc.len(), 2);
+
+            // Subscriber A terminates completely (`dead_count == 1`).
+            anchor_a.header().mark_closed();
+            anchor_a
+                .header()
+                .notify_terminated(&crate::error::ExitReason::Normal);
+            assert_eq!(mc.len(), 1);
+            assert!(!mc.is_empty());
+
+            // Subscriber B starts terminating on another thread and pauses after
+            // draining its attachment list but before running `Multicaster`'s hook.
+            let b_thread = std::thread::spawn(move || {
+                anchor_b.header().mark_closed();
+                anchor_b
+                    .header()
+                    .notify_terminated(&crate::error::ExitReason::Normal);
+            });
+            entered_rx.recv().unwrap();
+
+            if use_prune {
+                // `prune()` sees both closed slots (`A` already fired, `B` in-flight).
+                assert_eq!(mc.prune(), 2);
+            } else {
+                // `unsubscribe(B)` removes only `B`; dead `A` still occupies `members`.
+                assert!(!mc.unsubscribe(addr_b));
+            }
+
+            // CRITICAL `BUG-03` assertion: while `B`'s callback is still blocked
+            // in flight, `len()` MUST immediately be `0` and `is_empty()` MUST be
+            // `true` (never `1` / `false` due to premature `dead_count` underflow!).
+            assert_eq!(
+                mc.len(),
+                0,
+                "BUG-03 (use_prune={use_prune}): len() must be 0 with 0 live subscribers"
+            );
+            assert!(
+                mc.is_empty(),
+                "BUG-03 (use_prune={use_prune}): is_empty() must be true with 0 live subscribers"
+            );
+
+            // Release `B`'s delayed termination callback and join cleanly.
+            release_tx.send(()).unwrap();
+            b_thread.join().unwrap();
+
+            assert_eq!(mc.len(), 0);
+            assert!(mc.is_empty());
+
+            if !use_prune {
+                assert_eq!(mc.prune(), 1);
+            }
+            let tracker = mc.dead_tracker.as_ref().expect("tracker initialized");
+            assert_eq!(tracker.dead_count(), 0);
+            let sync = tracker.sync.lock().unwrap();
+            assert!(
+                sync.fired_unclaimed.is_empty(),
+                "BUG-03: fired_unclaimed must drain cleanly"
+            );
+            assert!(
+                sync.cancelled_in_flight.is_empty(),
+                "BUG-03: cancelled_in_flight must drain cleanly once delayed callback runs"
+            );
+        }
     }
 }
