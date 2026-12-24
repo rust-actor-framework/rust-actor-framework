@@ -116,7 +116,51 @@ impl TerminateAttachment {
 /// Strongly-typed strong reference handle to an actor accepting protocol `P`.
 ///
 /// Keeping at least one `ActorRef<P>` alive prevents the target actor from
-/// terminating with [`ExitReason::Unreachable`].
+/// terminating with [`ExitReason::Unreachable`]. Use [`ActorRef::downgrade`] to
+/// obtain a non-owning [`WeakActorRef<P>`] that can break reference cycles.
+///
+/// # Example
+///
+/// ```rust
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::time::Duration;
+/// use raf::prelude::*;
+///
+/// #[derive(Clone, Debug)]
+/// struct Ping(u32);
+///
+/// #[derive(Protocol, Clone, Debug)]
+/// #[protocol(name = "doc.handle.ping")]
+/// enum PingProto {
+///     #[request(reply = u32)]
+///     Ping(Ping),
+/// }
+///
+/// struct Echo;
+/// impl Actor for Echo { type Protocol = PingProto; }
+/// impl PingProtoHandler for Echo {
+///     fn handle_ping(&mut self, _ctx: &mut Context<Self>, msg: Ping) -> u32 { msg.0 }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// sys.block_on(async {
+///     let actor = sys.spawn_ready(Echo).await.unwrap();
+///     let weak: WeakActorRef<PingProto> = actor.downgrade();
+///     let upgraded = weak.upgrade().expect("actor is alive");
+///     let res = sys
+///         .async_client()
+///         .mail(Ping(7))
+///         .request(&upgraded, Duration::from_secs(5))
+///         .await
+///         .unwrap();
+///     assert_eq!(res, 7);
+/// });
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub struct ActorRef<P: Protocol> {
     repr: ActorRefRepr<P>,
 }

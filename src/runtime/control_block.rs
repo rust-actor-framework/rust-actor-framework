@@ -2266,6 +2266,18 @@ impl<P: Protocol> LocalStrongRef<P> {
         self.push_envelope_with_metric(envelope, true)
     }
 
+    /// Synchronous enqueue attempt that suppresses the `raf_mailbox_full_total`
+    /// counter on `SendError::MailboxFull`, used as the fast path of async
+    /// backpressured sends (`Recipient::send_async`, `pipe_to_self` abort
+    /// fallback) so a wait-and-succeed send never false-counts a drop (`ACT-B7`).
+    #[inline]
+    pub(crate) fn push_envelope_no_metric(
+        &self,
+        envelope: Envelope<P>,
+    ) -> Result<PushOutcome, (SendError, Envelope<P>)> {
+        self.push_envelope_with_metric(envelope, false)
+    }
+
     #[inline]
     fn push_envelope_with_metric(
         &self,
@@ -2301,10 +2313,10 @@ impl<P: Protocol> LocalStrongRef<P> {
 
     /// Explicit asynchronous backpressured send for bounded local mailboxes.
     ///
-    /// Fast path: attempts one synchronous lock-free `push_envelope`; only when
-    /// `SendError::MailboxFull` is observed does it register on the mailbox's
-    /// lazy `SpaceWaiterSlot` and await capacity release, close/shutdown, or
-    /// optional `timeout`.
+    /// Fast path: attempts one synchronous lock-free `push_envelope_no_metric`;
+    /// only when `SendError::MailboxFull` is observed does it register on the
+    /// mailbox's lazy `SpaceWaiterSlot` and await capacity release,
+    /// close/shutdown, or optional `timeout`.
     pub(crate) async fn send_envelope_async(
         &self,
         envelope: Envelope<P>,
@@ -2319,6 +2331,22 @@ impl<P: Protocol> LocalStrongRef<P> {
             Err((SendError::MailboxFull, env)) => env,
             Err((err, _)) => return Err(err),
         };
+        self.send_envelope_async_after_full(returned_env, system, timeout)
+            .await
+    }
+
+    /// Slow-path half of [`Self::send_envelope_async`] for callers that already
+    /// observed `SendError::MailboxFull` from [`Self::push_envelope_no_metric`]
+    /// (`ACT-B7`), avoiding a redundant second synchronous push attempt.
+    pub(crate) async fn send_envelope_async_after_full(
+        &self,
+        returned_env: Envelope<P>,
+        system: Option<&ActorSystem>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<(), SendError> {
+        if system.is_some_and(ActorSystem::is_fully_shutdown) {
+            return Err(SendError::SystemShutdown);
+        }
         if timeout == Some(std::time::Duration::ZERO) {
             crate::telemetry::record_mailbox_full(P::WIRE_NAME);
             return Err(SendError::MailboxFull);

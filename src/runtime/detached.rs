@@ -303,6 +303,133 @@ impl DetachedRegistry {
         DetachedHandle::new(abort)
     }
 
+    /// Spawns a detached task computing `T`, maps `Result<T, TaskFailed>` into
+    /// `M`, and delivers `M` asynchronously via `deliver_async` on completion
+    /// or panic, or synchronously via `on_cancel` if the task is aborted before
+    /// `fut` completes (`ACT-B1`: prevents `Context::pipe_to_self` from silently
+    /// dropping results when the target actor has a full bounded mailbox).
+    pub(crate) fn spawn_piped_async<Fut, T, M, Map, Deliver, DeliverFut, OnCancel>(
+        &self,
+        handle: &Handle,
+        fut: Fut,
+        map: Map,
+        deliver_async: Deliver,
+        on_cancel: OnCancel,
+    ) -> DetachedHandle
+    where
+        Fut: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+        M: Send + 'static,
+        Map: FnOnce(Result<T, TaskFailed>) -> M + Send + 'static,
+        Deliver: FnOnce(M) -> DeliverFut + Send + 'static,
+        DeliverFut: Future<Output = ()> + Send + 'static,
+        OnCancel: FnOnce(M) + Send + 'static,
+    {
+        struct CancelDeliverGuard<T, M, Map, OnCancel>
+        where
+            Map: FnOnce(Result<T, TaskFailed>) -> M,
+            OnCancel: FnOnce(M),
+        {
+            id: u64,
+            callbacks: Option<(Map, OnCancel)>,
+            _marker: std::marker::PhantomData<fn(T) -> M>,
+        }
+        impl<T, M, Map, OnCancel> Drop for CancelDeliverGuard<T, M, Map, OnCancel>
+        where
+            Map: FnOnce(Result<T, TaskFailed>) -> M,
+            OnCancel: FnOnce(M),
+        {
+            fn drop(&mut self) {
+                if let Some((map, on_cancel)) = self.callbacks.take()
+                    && let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
+                        let msg = map(Err(TaskFailed::Cancelled));
+                        on_cancel(msg);
+                    }))
+                {
+                    let panic_err = PanicError::from_panic_payload(&*payload);
+                    log::error!(
+                        "pipe_to_self cancellation callback #{} panicked: {panic_err}",
+                        self.id
+                    );
+                }
+            }
+        }
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed
+        {
+            drop(fut);
+            drop(deliver_async);
+            let _deliver = CancelDeliverGuard {
+                id,
+                callbacks: Some((map, on_cancel)),
+                _marker: std::marker::PhantomData::<fn(T) -> M>,
+            };
+            return DetachedHandle::already_finished();
+        }
+
+        let state = Arc::clone(&self.state);
+        // Construct BOTH RAII guards OUTSIDE `async move` so even an immediate
+        // `DetachedHandle::abort()` (or synchronous drop on a shut-down runtime)
+        // cleans up `tasks` AND delivers `Err(TaskFailed::Cancelled)`.
+        let cleanup = RegistryEntryGuard { id, state };
+        crate::telemetry::detached_task_spawned();
+        let mut deliver = CancelDeliverGuard {
+            id,
+            callbacks: Some((map, on_cancel)),
+            _marker: std::marker::PhantomData,
+        };
+
+        let join = handle.spawn(async move {
+            let _cleanup = cleanup;
+            tokio::pin!(fut);
+            let outcome = CatchUnwindFuture::new(fut)
+                .await
+                .map_err(TaskFailed::Panicked);
+            if let Some((map, _on_cancel)) = deliver.callbacks.take() {
+                match catch_unwind(AssertUnwindSafe(move || map(outcome))) {
+                    Ok(msg) => {
+                        let dfut = deliver_async(msg);
+                        tokio::pin!(dfut);
+                        if let Err(panic_err) = CatchUnwindFuture::new(dfut).await {
+                            log::error!("pipe_to_self delivery task #{id} panicked: {panic_err}");
+                        }
+                    }
+                    Err(payload) => {
+                        let panic_err = PanicError::from_panic_payload(&*payload);
+                        log::error!("pipe_to_self completion callback #{id} panicked: {panic_err}");
+                    }
+                }
+            }
+        });
+        let abort = join.abort_handle();
+
+        let should_abort = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if st.finished_early.remove(&id) {
+                false
+            } else if st.closed {
+                true
+            } else if !abort.is_finished() {
+                st.tasks.insert(id, abort.clone());
+                false
+            } else {
+                false
+            }
+        };
+        if should_abort {
+            abort.abort();
+        }
+        DetachedHandle::new(abort)
+    }
+
     /// Aborts all currently live detached tasks without permanently closing the
     /// registry.
     #[cfg_attr(not(test), allow(dead_code))]

@@ -256,11 +256,27 @@ where
 {
     let mut fut = pin!(fut);
     let mut wake_fut = pin!(mailbox.wake_slot().notified());
+    let mut wake_armed = false;
 
     poll_fn(|cx| {
+        // Every external executor wakeup must poll `fut` at least once unless
+        // preempted by `Kill`, because an external future inside `fut` (sleep,
+        // Notify, IO) may have coalesced its wakeup onto the same task `Waker`.
+        let mut should_poll_fut = true;
         loop {
-            // 1. Check Control channel: preempt immediately on Kill or active linked Kill;
-            //    defer all other signals.
+            // 1. Once `fut` has suspended at least once (`wake_armed == true`),
+            //    consume any pending WakeSlot permit and re-arm `WAKE_PARKED`
+            //    BEFORE draining Control/Response (`ACT-B2` / `ACT-P2`). This
+            //    eliminates the spurious double-poll after every RPC reply
+            //    while keeping zero atomic overhead for zero-suspend handlers.
+            if wake_armed {
+                while wake_fut.as_mut().poll(cx).is_ready() {
+                    wake_fut.set(mailbox.wake_slot().notified());
+                }
+            }
+
+            // 2. Check Control channel: preempt immediately on Kill or active
+            //    linked Kill; defer all other signals.
             while let Some(sig) = mailbox.pop_control() {
                 match sig {
                     ControlSignal::Kill => return Poll::Ready(AsyncPollOutcome::Killed),
@@ -273,12 +289,20 @@ where
                 }
             }
 
-            // 2. Drain Response channel in real time before polling the suspended handler future.
+            // 3. Drain Response channel in real time before polling the suspended
+            //    handler future.
             while let Some(resp) = mailbox.pop_response() {
                 on_response(resp, cx.waker());
+                should_poll_fut = true;
             }
 
-            // 3. Poll the handler / on_start future inside `catch_unwind` with event-actor guard.
+            if !should_poll_fut {
+                return Poll::Pending;
+            }
+            should_poll_fut = false;
+
+            // 4. Poll the handler / on_start future inside `catch_unwind` with
+            //    event-actor guard.
             match catch_unwind(AssertUnwindSafe(|| {
                 let _guard = EventActorContextGuard::enter();
                 fut.as_mut().poll(cx)
@@ -292,13 +316,18 @@ where
                 Ok(Poll::Pending) => {}
             }
 
-            // 4. Register/check WakeSlot so incoming Kill or Response immediately wakes this poll.
-            match wake_fut.as_mut().poll(cx) {
-                Poll::Ready(()) => {
+            // 5. On the first suspension, arm `wake_fut` (`SeqCst` `WAKE_PARKED`)
+            //    before re-checking `has_aux_pending_seqcst()` (Dekker pair).
+            //    On subsequent suspensions, `wake_fut` is already armed from
+            //    Step 1; re-loop only if a Control or Response arrived during Step 4.
+            if !wake_armed {
+                while wake_fut.as_mut().poll(cx).is_ready() {
                     wake_fut.set(mailbox.wake_slot().notified());
-                    // Re-loop immediately to inspect why WakeSlot fired.
                 }
-                Poll::Pending => return Poll::Pending,
+                wake_armed = true;
+            }
+            if !mailbox.has_aux_pending_seqcst() {
+                return Poll::Pending;
             }
         }
     })
@@ -1116,7 +1145,6 @@ where
         }
         _ => None,
     };
-    ctx.flush_unstashed_staging();
     ctx.clear_current_meta();
     step_exit
 }
@@ -1155,20 +1183,13 @@ where
     let is_bounded = anchor.mailbox().is_bounded();
     let is_mixed = matches!(A::MODE, DispatchMode::Mixed);
     let mut batch_holds_slots = false;
-    let mut pending_slot_releases = 0usize;
     let mut processed = 0usize;
     let mut biz_processed = 0usize;
     let mut dirty_activity = false;
 
     let spill_batch = |batch: &mut StackBatch<Envelope<A::Protocol>, SYNC_STACK_BATCH_CAP>,
                        holds_slots: bool,
-                       pending_releases: &mut usize,
-                       mailbox: &ActorMailbox<A::Protocol>,
                        ctx: &Context<A>| {
-        if *pending_releases > 0 {
-            mailbox.release_bounded_slots(*pending_releases);
-            *pending_releases = 0;
-        }
         if !batch.is_empty() {
             ctx.prepend_prefetched_normal_from_batch(batch, holds_slots);
         }
@@ -1177,14 +1198,9 @@ where
     let refill_normal_batch =
         |batch: &mut StackBatch<Envelope<A::Protocol>, SYNC_STACK_BATCH_CAP>,
          holds_slots: &mut bool,
-         pending_releases: &mut usize,
          mailbox: &ActorMailbox<A::Protocol>,
          max_fill: usize|
          -> Option<(Envelope<A::Protocol>, bool)> {
-            if *pending_releases > 0 {
-                mailbox.release_bounded_slots(*pending_releases);
-                *pending_releases = 0;
-            }
             if is_mixed {
                 // `R4-PERF-04` + `R4-BUG-06`: Both bounded AND unbounded `Mixed`
                 // actors pop only the contiguous synchronous prefix so async
@@ -1231,26 +1247,14 @@ where
             {
                 match sig {
                     ControlSignal::Kill => {
-                        spill_batch(
-                            &mut batch,
-                            batch_holds_slots,
-                            &mut pending_slot_releases,
-                            anchor.mailbox(),
-                            ctx,
-                        );
+                        spill_batch(&mut batch, batch_holds_slots, ctx);
                         return (SyncBatchOutcome::Exit(ExitReason::Kill), biz_processed);
                     }
                     ControlSignal::Unreachable => {
                         *unreachable_shutdown = true;
                     }
                     ControlSignal::Quit(reason) => {
-                        spill_batch(
-                            &mut batch,
-                            batch_holds_slots,
-                            &mut pending_slot_releases,
-                            anchor.mailbox(),
-                            ctx,
-                        );
+                        spill_batch(&mut batch, batch_holds_slots, ctx);
                         return (SyncBatchOutcome::Exit(reason), biz_processed);
                     }
                     ControlSignal::UserShutdown => {
@@ -1268,13 +1272,7 @@ where
                         ctx.flush_unstashed_staging();
                         if let Err(payload) = res {
                             crate::telemetry::record_actor_panic(A::Protocol::WIRE_NAME, "handler");
-                            spill_batch(
-                                &mut batch,
-                                batch_holds_slots,
-                                &mut pending_slot_releases,
-                                anchor.mailbox(),
-                                ctx,
-                            );
+                            spill_batch(&mut batch, batch_holds_slots, ctx);
                             return (
                                 SyncBatchOutcome::Exit(ExitReason::Panic(
                                     PanicError::from_panic_payload(&*payload),
@@ -1283,13 +1281,7 @@ where
                             );
                         }
                         if let Some(r) = ctx.__take_quit_reason() {
-                            spill_batch(
-                                &mut batch,
-                                batch_holds_slots,
-                                &mut pending_slot_releases,
-                                anchor.mailbox(),
-                                ctx,
-                            );
+                            spill_batch(&mut batch, batch_holds_slots, ctx);
                             return (SyncBatchOutcome::Exit(r), biz_processed);
                         }
                         processed += 1;
@@ -1302,13 +1294,7 @@ where
                             continue;
                         }
                         if exit.reason == ExitReason::Kill {
-                            spill_batch(
-                                &mut batch,
-                                batch_holds_slots,
-                                &mut pending_slot_releases,
-                                anchor.mailbox(),
-                                ctx,
-                            );
+                            spill_batch(&mut batch, batch_holds_slots, ctx);
                             return (SyncBatchOutcome::Exit(ExitReason::Kill), biz_processed);
                         }
                         ctx.clear_current_meta();
@@ -1319,13 +1305,7 @@ where
                         ctx.flush_unstashed_staging();
                         if let Err(payload) = res {
                             crate::telemetry::record_actor_panic(A::Protocol::WIRE_NAME, "handler");
-                            spill_batch(
-                                &mut batch,
-                                batch_holds_slots,
-                                &mut pending_slot_releases,
-                                anchor.mailbox(),
-                                ctx,
-                            );
+                            spill_batch(&mut batch, batch_holds_slots, ctx);
                             return (
                                 SyncBatchOutcome::Exit(ExitReason::Panic(
                                     PanicError::from_panic_payload(&*payload),
@@ -1334,13 +1314,7 @@ where
                             );
                         }
                         if let Some(r) = ctx.__take_quit_reason() {
-                            spill_batch(
-                                &mut batch,
-                                batch_holds_slots,
-                                &mut pending_slot_releases,
-                                anchor.mailbox(),
-                                ctx,
-                            );
+                            spill_batch(&mut batch, batch_holds_slots, ctx);
                             return (SyncBatchOutcome::Exit(r), biz_processed);
                         }
                         processed += 1;
@@ -1384,7 +1358,6 @@ where
                 let Some(pair) = refill_normal_batch(
                     &mut batch,
                     &mut batch_holds_slots,
-                    &mut pending_slot_releases,
                     anchor.mailbox(),
                     max_fill,
                 ) else {
@@ -1406,7 +1379,6 @@ where
                 let Some(pair) = refill_normal_batch(
                     &mut batch,
                     &mut batch_holds_slots,
-                    &mut pending_slot_releases,
                     anchor.mailbox(),
                     max_fill,
                 ) else {
@@ -1425,7 +1397,6 @@ where
             let Some(pair) = refill_normal_batch(
                 &mut batch,
                 &mut batch_holds_slots,
-                &mut pending_slot_releases,
                 anchor.mailbox(),
                 max_fill,
             ) else {
@@ -1453,13 +1424,7 @@ where
             if dirty_activity {
                 ctx.touch_activity();
             }
-            spill_batch(
-                &mut batch,
-                batch_holds_slots,
-                &mut pending_slot_releases,
-                anchor.mailbox(),
-                ctx,
-            );
+            spill_batch(&mut batch, batch_holds_slots, ctx);
             return (
                 SyncBatchOutcome::AsyncStep { env, processed },
                 biz_processed,
@@ -1549,13 +1514,7 @@ where
                     if dirty_activity {
                         ctx.touch_activity();
                     }
-                    spill_batch(
-                        &mut batch,
-                        batch_holds_slots,
-                        &mut pending_slot_releases,
-                        anchor.mailbox(),
-                        ctx,
-                    );
+                    spill_batch(&mut batch, batch_holds_slots, ctx);
                     let rebuilt = Envelope::request(
                         env_sender,
                         reply_to,
@@ -1593,13 +1552,7 @@ where
         }
 
         if let Some(reason) = step_exit {
-            spill_batch(
-                &mut batch,
-                batch_holds_slots,
-                &mut pending_slot_releases,
-                anchor.mailbox(),
-                ctx,
-            );
+            spill_batch(&mut batch, batch_holds_slots, ctx);
             return (SyncBatchOutcome::Exit(reason), biz_processed);
         }
         processed += 1;
@@ -1608,13 +1561,7 @@ where
     if dirty_activity {
         ctx.touch_activity();
     }
-    spill_batch(
-        &mut batch,
-        batch_holds_slots,
-        &mut pending_slot_releases,
-        anchor.mailbox(),
-        ctx,
-    );
+    spill_batch(&mut batch, batch_holds_slots, ctx);
 
     let outcome = if processed >= batch_limit || ctx.has_unstashed() {
         SyncBatchOutcome::Yield
@@ -2030,7 +1977,6 @@ where
         }
     };
 
-    ctx.flush_unstashed_staging();
     ctx.clear_current_meta();
     if is_business_msg {
         ctx.touch_activity();

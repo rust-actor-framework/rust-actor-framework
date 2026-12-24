@@ -240,18 +240,21 @@ where
     );
     // SAFETY: Vtable was instantiated for the exact protocol `P` of `erased`.
     let local = unsafe { erased.borrow_typed::<P>() };
-    let returned = match local.push_envelope(env) {
+    let returned = match local.push_envelope_no_metric(env) {
         Ok(_) => return FastOrAsync::Ready(Ok(())),
         Err((SendError::MailboxFull, env)) => env,
         Err((err, _)) => return FastOrAsync::Ready(Err(err)),
     };
     if timeout == Some(Duration::ZERO) {
+        crate::telemetry::record_mailbox_full(P::WIRE_NAME);
         return FastOrAsync::Ready(Err(SendError::MailboxFull));
     }
     // SAFETY: Same protocol `P` invariant as above; owned clone keeps control block alive across `.await`.
     let owned = unsafe { erased.clone_typed::<P>() };
     FastOrAsync::Pending(Box::pin(async move {
-        owned.send_envelope_async(returned, system, timeout).await
+        owned
+            .send_envelope_async_after_full(returned, system, timeout)
+            .await
     }))
 }
 
@@ -581,6 +584,50 @@ enum WeakRecipientRepr<M: Send + 'static> {
 /// `ActorControlBlock` (or remote `ProxyControlBlock`) reference count with
 /// zero additional heap allocation, and works seamlessly with all five
 /// `mail(msg)` builder entrypoints via [`OneWayTarget<M>`].
+///
+/// # Example
+///
+/// ```rust
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::time::Duration;
+/// use raf::actor::Recipient;
+/// use raf::prelude::*;
+///
+/// #[derive(Clone, Debug)]
+/// struct Add(i32);
+/// #[derive(Clone, Debug)]
+/// struct Get;
+///
+/// #[derive(Protocol, Clone, Debug)]
+/// #[protocol(name = "doc.recipient.acc")]
+/// enum AccProto {
+///     Add(Add),
+///     #[request(reply = i32)]
+///     Get(Get),
+/// }
+///
+/// struct Acc(i32);
+/// impl Actor for Acc { type Protocol = AccProto; }
+/// impl AccProtoHandler for Acc {
+///     fn handle_add(&mut self, _ctx: &mut Context<Self>, msg: Add) { self.0 += msg.0; }
+///     fn handle_get(&mut self, _ctx: &mut Context<Self>, _msg: Get) -> i32 { self.0 }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// sys.block_on(async {
+///     let actor = sys.spawn_ready(Acc(0)).await.unwrap();
+///     let sink: Recipient<Add> = actor.recipient();
+///     let client = sys.async_client();
+///     client.mail(Add(12)).send(&sink).unwrap();
+///     let total = client.mail(Get).request(&actor, Duration::from_secs(5)).await.unwrap();
+///     assert_eq!(total, 12);
+/// });
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub struct Recipient<M: Send + 'static> {
     repr: RecipientRepr<M>,
 }
@@ -886,6 +933,49 @@ enum WeakRequestRecipientRepr<Req: Send + 'static, Reply: Send + 'static> {
 /// Created via [`ActorRef::request_recipient`]. Supports `.request(&who, timeout)`,
 /// delayed requests, `ResponsePromise::delegate`, and `raf::sync_request` with
 /// zero extra heap allocations.
+///
+/// # Example
+///
+/// ```rust
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::time::Duration;
+/// use raf::actor::RequestRecipient;
+/// use raf::prelude::*;
+///
+/// #[derive(Clone, Debug)]
+/// struct Square(i32);
+///
+/// #[derive(Protocol, Clone, Debug)]
+/// #[protocol(name = "doc.req_recipient.sq")]
+/// enum SqProto {
+///     #[request(reply = i32)]
+///     Square(Square),
+/// }
+///
+/// struct Squarer;
+/// impl Actor for Squarer { type Protocol = SqProto; }
+/// impl SqProtoHandler for Squarer {
+///     fn handle_square(&mut self, _ctx: &mut Context<Self>, msg: Square) -> i32 { msg.0 * msg.0 }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// sys.block_on(async {
+///     let actor = sys.spawn_ready(Squarer).await.unwrap();
+///     let target: RequestRecipient<Square, i32> = actor.request_recipient();
+///     let val = sys
+///         .async_client()
+///         .mail(Square(9))
+///         .request(&target, Duration::from_secs(5))
+///         .await
+///         .unwrap();
+///     assert_eq!(val, 81);
+/// });
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub struct RequestRecipient<Req: Send + 'static, Reply: Send + 'static> {
     repr: RequestRecipientRepr<Req, Reply>,
 }

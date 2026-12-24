@@ -77,6 +77,36 @@ impl<P: Protocol> fmt::Debug for CompanionEvent<P> {
 ///
 /// Created via [`ActorSystem::spawn_companion`]. Bounded capacities automatically
 /// leverage `PriorityQueueBackend`'s lock-free `BoundedMpmcRing` fast path.
+///
+/// # Example
+///
+/// ```rust
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use raf::actor::CompanionEvent;
+/// use raf::prelude::*;
+///
+/// #[derive(Protocol, Clone, Debug)]
+/// #[protocol(name = "doc.companion.ui")]
+/// enum UiProto {
+///     Notify(u32),
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// sys.block_on(async {
+///     let (handle, mut companion) = sys.spawn_companion::<UiProto>(Some(8)).unwrap();
+///     sys.async_client().mail(UiProto::Notify(42)).send(&handle).unwrap();
+///     match companion.next().await.unwrap() {
+///         CompanionEvent::Message { msg: UiProtoBlockingMessage::Notify(v), .. } => assert_eq!(v, 42),
+///         other => panic!("unexpected event: {other:?}"),
+///     }
+///     companion.close(ExitReason::Normal);
+/// });
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub struct ActorCompanion<P: Protocol> {
     addr: ActorAddr,
     system: ActorSystem,

@@ -62,6 +62,54 @@ pub struct NodeDown {
 /// - Lifecycle and system hooks on `Actor` always use the `on_*` prefix.
 /// - Protocol business message handlers on generated `<Protocol>Handler` traits
 ///   always use the `handle_*` prefix.
+///
+/// # Example
+///
+/// ```rust
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::time::Duration;
+/// use raf::prelude::*;
+///
+/// #[derive(Clone, Debug)]
+/// struct Inc(i64);
+///
+/// #[derive(Protocol, Clone, Debug)]
+/// #[protocol(name = "doc.actor.counter")]
+/// enum CounterProto {
+///     #[request(reply = i64)]
+///     Inc(Inc),
+/// }
+///
+/// struct Counter { value: i64 }
+///
+/// impl Actor for Counter {
+///     type Protocol = CounterProto;
+/// }
+///
+/// impl CounterProtoHandler for Counter {
+///     fn handle_inc(&mut self, _ctx: &mut Context<Self>, msg: Inc) -> i64 {
+///         self.value += msg.0;
+///         self.value
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// sys.block_on(async {
+///     let counter = sys.spawn_ready(Counter { value: 10 }).await.unwrap();
+///     let out = sys
+///         .async_client()
+///         .mail(Inc(5))
+///         .request(&counter, Duration::from_secs(5))
+///         .await
+///         .unwrap();
+///     assert_eq!(out, 15);
+/// });
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub trait Actor: Send + Sized + 'static {
     /// Static message protocol accepted by this actor.
     type Protocol: Protocol;

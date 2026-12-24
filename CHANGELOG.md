@@ -9,6 +9,24 @@ Versions `0.1.0` and `0.2.0` were internal milestones. Version `0.3.0` was the f
 
 ## [Unreleased]
 
+### Added
+- Added runnable rustdoc examples (`cargo test --doc`) across core `raf::actor` public types (`Actor`, `Context`, `ActorRef`, `Recipient`, `RequestRecipient`, `Stash`, `ActorCompanion`, and `StreamSubscription`) and comprehensive deterministic regression coverage in `tests/actor_audit_regressions.rs`.
+
+### Changed
+- Optimized `Context::consume_stream` (`src/actor/stream_consumer.rs`) to pull ready bursts of up to `batch_credits - in_flight` items per poll, publish them via a single `SpscProducer::push_bulk` + amortized `in_flight` update, lazily register `producer_wake.notified()` only on `Poll::Pending`, and perform a read-only `drain_scheduled` fast check before CAS (+9% to +69% throughput on fast sync/async streams, ~5.5× on yield-1 streams, with zero added latency on slow streams).
+- Optimized `poll_with_3way_dispatch` (`src/actor/cell.rs`) to keep zero `WakeSlot` overhead on zero-suspend async handlers while re-arming `WakeSlot` at the top of the poll loop once suspended, eliminating spurious double-polls after every RPC reply (-27% to -32% future polls and +12% to +64% throughput on sequential and fan-out async RPCs).
+- Removed dead `pending_slot_releases` bookkeeping in `run_sync_batch` and redundant `flush_unstashed_staging()` calls before `clear_current_meta()` in `src/actor/cell.rs`.
+
+### Fixed
+- **`Context::pipe_to_self` / `pipe_to_self_urgent` on bounded mailboxes (`ACT-B1`)**: switched piped result delivery to asynchronous backpressure (`DetachedRegistry::spawn_piped_async` + `LocalStrongRef::send_envelope_async`, with a tracked async fallback when `DetachedHandle::abort()` races against a full bounded mailbox) so results and `TaskFailed::Cancelled` notifications are no longer silently dropped on `SendError::MailboxFull`.
+- **3-way async `.await` double-poll and deferred control signals (`ACT-B2`)**: fixed `poll_with_3way_dispatch` so consuming an RPC reply or deferring a non-`Kill` control signal (`NodeDown`, `UserShutdown`, `LinkedExit(Normal)`) no longer triggers a spurious extra poll of the suspended handler future.
+- **Stream consumer edge cases (`ACT-B3`)**: fixed `poll_fn` in `start_stream_consumer` to loop `while notified.as_mut().poll(cx).is_ready()` so cancellation wakeups cannot be lost after concurrent credit releases, cleared `task_handle` on natural EOF so retained `StreamSubscription` values do not pin finished handles, and returned an immediately cancelled subscription without polling when called on an already-closed actor.
+- **`on_exit` resource scheduling guards (`ACT-B4`)**: guarded `run_delayed`, `run_delayed_weak`, `set_idle_timeout`, `run_interval*`, `monitor_node`, and `consume_stream*` against already-closed (`CLOSED_BIT`) actors so calls inside `Actor::on_exit` return cancelled/no-op immediately without pinning strong self-references or leaking timers/monitors; also ensured `Context::drop` cleans up timers and unstashed envelopes.
+- **`spawn_with` retained `init_ctx` cleanup (`ACT-B5`)**: tracked adoption state on `InitTransfer` so an initialization `Context<A>` moved into `A` or a detached task and dropped after `adopt_init_transfer` directly cleans up its timers, node monitors, and unstashed envelopes instead of depositing them into an already-adopted transfer slot.
+- **Unstashed normal ordering (`ACT-B6`)**: fixed `Context::pop_unstashed_normal_with_slot` to drain in the documented order `stashed_normal -> prefetched_normal -> stream_batches`.
+- **`Recipient::send_async` / `send_timeout` metric accuracy (`ACT-B7`)**: routed `local_one_way_start_async` through `push_envelope_no_metric` and `send_envelope_async_after_full`, eliminating false `raf.actor.mailbox_full_rejections_total` counts on backpressured successes, double increments on timeouts, and redundant synchronous push retries.
+- **`Stash::push_request` priority preservation**: preserved the original `RawReplyRoute` priority (e.g., `Priority::High`) when stashing a deferred request from a handler running at a different priority.
+
 ## [0.3.2] - 2026-12-21
 
 ### Added

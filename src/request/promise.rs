@@ -189,6 +189,13 @@ impl RawReplyRoute {
             .map_or(Priority::Normal, |s| s.priority())
     }
 
+    /// Returns the request's base [`Priority`] if this route wraps a live sink,
+    /// or `None` for an inert `RawReplyRoute::empty()`.
+    #[inline]
+    pub(crate) fn priority_opt(&self) -> Option<Priority> {
+        self.sink.as_ref().map(|s| s.priority())
+    }
+
     /// Returns the originating system [`Clock`], if bound to an `ActorSystem`.
     #[allow(dead_code)]
     #[inline]

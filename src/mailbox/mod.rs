@@ -93,6 +93,15 @@ impl<P: Protocol> ActorMailbox<P> {
         self.aux_pending.load(Ordering::Acquire) != 0
     }
 
+    /// `SeqCst` variant of [`Self::has_aux_pending`] paired with
+    /// `SingleNotified::poll`'s `SeqCst` `WAKE_PARKED` publication inside
+    /// `poll_with_3way_dispatch` to form an architecture-independent Dekker
+    /// handshake (`ACT-B2` / `ACT-P2`).
+    #[inline]
+    pub(crate) fn has_aux_pending_seqcst(&self) -> bool {
+        self.aux_pending.load(Ordering::SeqCst) != 0
+    }
+
     /// Returns the concrete statically-dispatched business queue backend kind.
     #[inline]
     #[allow(dead_code)]

@@ -60,6 +60,59 @@ impl<T: fmt::Debug> std::error::Error for StashFullError<T> {}
 ///
 /// Constructed with [`Stash::new`] or [`Stash::default`] (default capacity:
 /// [`DEFAULT_STASH_CAPACITY`] = `1,024`).
+///
+/// # Example
+///
+/// ```rust
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::time::Duration;
+/// use raf::actor::Stash;
+/// use raf::prelude::*;
+///
+/// #[derive(Clone, Debug)]
+/// struct Query;
+///
+/// #[derive(Protocol, Clone, Debug)]
+/// #[protocol(name = "doc.stash.fsm")]
+/// enum FsmProto {
+///     Ready(u32),
+///     #[request(reply = u32, deferred)]
+///     Query(Query),
+/// }
+///
+/// struct Fsm {
+///     value: Option<u32>,
+///     stash: Stash<FsmProto>,
+/// }
+/// impl Actor for Fsm { type Protocol = FsmProto; }
+/// impl FsmProtoHandler for Fsm {
+///     fn handle_ready(&mut self, ctx: &mut Context<Self>, v: u32) {
+///         self.value = Some(v);
+///         self.stash.unstash_all(ctx);
+///     }
+///     fn handle_query(&mut self, ctx: &mut Context<Self>, req: Query, promise: ResponsePromise<u32>) {
+///         if let Some(v) = self.value {
+///             promise.deliver(v);
+///         } else {
+///             self.stash.push_request(ctx, req, promise).unwrap();
+///         }
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// sys.block_on(async {
+///     let fsm = sys.spawn_ready(Fsm { value: None, stash: Stash::new(16) }).await.unwrap();
+///     let client = sys.async_client();
+///     let req = client.mail(Query).request(&fsm, Duration::from_secs(5));
+///     client.mail(FsmProto::Ready(99)).send(&fsm).unwrap();
+///     assert_eq!(req.await.unwrap(), 99);
+/// });
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub struct Stash<P: Protocol> {
     queue: VecDeque<Envelope<P>>,
     max_capacity: usize,
@@ -180,14 +233,19 @@ impl<P: Protocol> Stash<P> {
             return Err(StashFullError((req, promise)));
         }
         self.bind_owner(ctx);
-        let priority = ctx.current_priority();
-        let (route, message_id, sender) = match promise.into_raw_route() {
+        let (route, message_id, sender, priority) = match promise.into_raw_route() {
             Some(raw) => {
                 let mid = raw.message_id();
                 let sender = raw.original_sender().or_else(|| ctx.sender());
-                (raw, mid, sender)
+                let priority = raw.priority_opt().unwrap_or_else(|| ctx.current_priority());
+                (raw, mid, sender, priority)
             }
-            None => (RawReplyRoute::empty(), MessageId::NONE, ctx.sender()),
+            None => (
+                RawReplyRoute::empty(),
+                MessageId::NONE,
+                ctx.sender(),
+                ctx.current_priority(),
+            ),
         };
         self.queue.push_back(Envelope::request(
             sender,

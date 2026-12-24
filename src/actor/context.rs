@@ -23,7 +23,7 @@ use crate::actor::lifecycle::{
 use crate::actor::{Actor, ActorRef, HandlerDispatch, WeakActorRef};
 use crate::blocking::BlockingActor;
 use crate::config::{BlockingOptions, SpawnOptions};
-use crate::error::{ActorError, ExitReason, RequestError};
+use crate::error::{ActorError, ExitReason, RequestError, SendError};
 use crate::id::{ActorAddr, MonitorId, NodeId, NodeMonitorId};
 use crate::mailbox::{ControlSignal, Envelope, MessageOrigin, Priority, ResponseEnvelope};
 use crate::protocol::{Payload, Protocol};
@@ -526,6 +526,7 @@ impl<P: Protocol> UnstashedFront<P> {
 }
 
 pub(crate) struct InitTransfer<A: Actor> {
+    adopted: bool,
     quit: Option<ExitReason>,
     idle_generation: u64,
     idle_state: Option<Box<IdleState<A>>>,
@@ -536,6 +537,55 @@ pub(crate) struct InitTransfer<A: Actor> {
 
 /// Execution context passed to event-based [`Actor`] lifecycle hooks and
 /// protocol message handlers.
+///
+/// All messaging (`mail`), spawning (`spawn`), monitoring (`monitor` / `watch`),
+/// linking (`link`), timers (`run_delayed`, `run_interval`, `set_idle_timeout`),
+/// and stream ingestion (`consume_stream`) methods take `&self` so async
+/// handlers can fan out concurrent requests with `tokio::join!`.
+///
+/// # Example
+///
+/// ```rust
+/// # #[cfg(feature = "macros")]
+/// # fn main() {
+/// use std::time::Duration;
+/// use raf::prelude::*;
+///
+/// #[derive(Clone, Debug)]
+/// struct Double(i32);
+///
+/// #[derive(Protocol, Clone, Debug)]
+/// #[protocol(name = "doc.context.math")]
+/// enum MathProto {
+///     #[request(reply = i32)]
+///     Double(Double),
+///     Stop,
+/// }
+///
+/// struct MathActor;
+/// impl Actor for MathActor { type Protocol = MathProto; }
+/// impl MathProtoHandler for MathActor {
+///     fn handle_double(&mut self, _ctx: &mut Context<Self>, msg: Double) -> i32 {
+///         msg.0 * 2
+///     }
+///     fn handle_stop(&mut self, ctx: &mut Context<Self>) {
+///         ctx.quit(ExitReason::Normal);
+///     }
+/// }
+///
+/// let sys = ActorSystem::new(ActorSystemConfig::default()).unwrap();
+/// sys.block_on(async {
+///     let actor = sys.spawn_ready(MathActor).await.unwrap();
+///     let client = sys.async_client();
+///     let v = client.mail(Double(21)).request(&actor, Duration::from_secs(5)).await.unwrap();
+///     assert_eq!(v, 42);
+///     client.mail(MathProto::Stop).send(&actor).unwrap();
+/// });
+/// sys.shutdown_blocking().unwrap();
+/// # }
+/// # #[cfg(not(feature = "macros"))]
+/// # fn main() {}
+/// ```
 pub struct Context<A: Actor> {
     binding: Option<LiveBinding<A::Protocol>>,
     current_sender: Cell<Option<ActorAddr>>,
@@ -609,6 +659,7 @@ impl<A: Actor> Context<A> {
     /// into the main `Context<A>` upon completion, failure, or panic.
     pub(crate) fn spawn_init_view(&self) -> (Self, Arc<Mutex<InitTransfer<A>>>) {
         let transfer = Arc::new(Mutex::new(InitTransfer {
+            adopted: false,
             quit: None,
             idle_generation: self.idle_generation.get(),
             idle_state: None,
@@ -646,6 +697,7 @@ impl<A: Actor> Context<A> {
         transfer: &Mutex<InitTransfer<A>>,
     ) -> Option<ExitReason> {
         let mut guard = transfer.lock().unwrap_or_else(|p| p.into_inner());
+        guard.adopted = true;
         self.idle_generation
             .set(self.idle_generation.get().max(guard.idle_generation));
         if let Some(idle) = guard.idle_state.take() {
@@ -833,7 +885,7 @@ impl<A: Actor> Context<A> {
     pub fn monitor_node(&self, node_id: NodeId) -> NodeMonitorId {
         let id = allocate_node_monitor_id();
         let b = self.live();
-        if node_id == b.system.node_id() {
+        if node_id == b.system.node_id() || b.self_header.is_closed() {
             return id;
         }
         self.node_monitors
@@ -1180,6 +1232,13 @@ impl<A: Actor> Context<A> {
         )
     }
 
+    #[inline]
+    fn is_closed(&self) -> bool {
+        self.binding
+            .as_ref()
+            .is_some_and(|b| b.self_header.is_closed())
+    }
+
     fn pipe_to_self_with_priority<Fut, T, Map>(
         &self,
         fut: Fut,
@@ -1191,21 +1250,33 @@ impl<A: Actor> Context<A> {
         T: Send + 'static,
         Map: FnOnce(Result<T, TaskFailed>) -> A::Protocol + Send + 'static,
     {
-        let weak = self.self_weak();
+        let weak_deliver = self.live().self_weak.clone();
+        let weak_cancel = weak_deliver.clone();
         let target_addr = self.self_addr();
         let sys = self.system();
-        sys.detached_registry()
-            .spawn_piped(&sys.handle(), fut, move |outcome| {
-                let msg = map(outcome);
-                if let Some(strong) = weak.upgrade() {
+        let sys_deliver = sys.clone();
+        let sys_cancel = sys.clone();
+        sys.detached_registry().spawn_piped_async(
+            &sys.handle(),
+            fut,
+            map,
+            move |msg| async move {
+                if let Some(strong) = weak_deliver.upgrade() {
                     let env = Envelope::one_way(
                         None,
                         priority,
                         MessageOrigin::Direct,
                         Payload::Owned(msg),
                     );
-                    if let Err((_, undelivered)) = strong.push_envelope(env) {
-                        undelivered.discard_on_close(target_addr);
+                    if let Err(err) = strong
+                        .send_envelope_async(env, Some(&sys_deliver), None)
+                        .await
+                        && log::log_enabled!(log::Level::Trace)
+                    {
+                        log::trace!(
+                            "pipe_to_self dead-letter dropped for exited actor {target_addr} (protocol={}, err={err:?})",
+                            A::Protocol::WIRE_NAME,
+                        );
                     }
                 } else if log::log_enabled!(log::Level::Trace) {
                     log::trace!(
@@ -1213,7 +1284,49 @@ impl<A: Actor> Context<A> {
                         A::Protocol::WIRE_NAME,
                     );
                 }
-            })
+            },
+            move |msg| {
+                if let Some(strong) = weak_cancel.upgrade() {
+                    let env = Envelope::one_way(
+                        None,
+                        priority,
+                        MessageOrigin::Direct,
+                        Payload::Owned(msg),
+                    );
+                    match strong.push_envelope_no_metric(env) {
+                        Ok(_) => {}
+                        Err((SendError::MailboxFull, undelivered)) => {
+                            let sys_fallback = sys_cancel.clone();
+                            // If `abort()` raced with a full bounded mailbox while the
+                            // system is still live, offload async backpressure wait to a
+                            // tracked detached task; during `ActorSystem::shutdown()` the
+                            // registry is already closed so this drops cleanly with zero
+                            // deadlock or orphan tasks (`ACT-B1`).
+                            sys_cancel.detached_registry().spawn_detached(
+                                &sys_cancel.handle(),
+                                async move {
+                                    let _ = strong
+                                        .send_envelope_async_after_full(
+                                            undelivered,
+                                            Some(&sys_fallback),
+                                            None,
+                                        )
+                                        .await;
+                                },
+                            );
+                        }
+                        Err((_, undelivered)) => {
+                            undelivered.discard_on_close(target_addr);
+                        }
+                    }
+                } else if log::log_enabled!(log::Level::Trace) {
+                    log::trace!(
+                        "pipe_to_self dead-letter dropped for exited actor {target_addr} (protocol={})",
+                        A::Protocol::WIRE_NAME,
+                    );
+                }
+            },
+        )
     }
 
     /// Schedules a closure to run serially inside this actor's context after `delay`.
@@ -1225,6 +1338,9 @@ impl<A: Actor> Context<A> {
     where
         F: FnOnce(&mut A, &mut Context<A>) + Send + 'static,
     {
+        if self.is_closed() {
+            return Scheduled::cancelled();
+        }
         let self_ref = self.self_ref();
         let clock = self.system().clock();
         let Some(deadline) = clock.now().checked_add(delay) else {
@@ -1245,6 +1361,9 @@ impl<A: Actor> Context<A> {
     where
         F: FnOnce(&mut A, &mut Context<A>) + Send + 'static,
     {
+        if self.is_closed() {
+            return Scheduled::cancelled();
+        }
         let weak = self.self_weak();
         let clock = self.system().clock();
         let Some(deadline) = clock.now().checked_add(delay) else {
@@ -1281,6 +1400,9 @@ impl<A: Actor> Context<A> {
     ) where
         F: FnMut(&mut A, &mut Context<A>) + Send + 'static,
     {
+        if self.is_closed() {
+            return;
+        }
         let effective_timeout = if matches!(repeat, IdleRepeat::Repeat) && timeout.is_zero() {
             Duration::from_nanos(1)
         } else {
@@ -1530,6 +1652,9 @@ impl<A: Actor> Context<A> {
         strong_self: bool,
         callback: IdleCallbackFn<A>,
     ) -> Scheduled {
+        if self.is_closed() {
+            return Scheduled::cancelled();
+        }
         let effective_period = if period.is_zero() {
             Duration::from_nanos(1)
         } else {
@@ -1880,8 +2005,8 @@ impl<A: Actor> Context<A> {
             .stashed_normal
             .pop_front()
             .map(|e| (e, false))
-            .or_else(|| front.pop_stream_next().map(|e| (e, false)))
-            .or_else(|| front.prefetched_normal.pop_front());
+            .or_else(|| front.prefetched_normal.pop_front())
+            .or_else(|| front.pop_stream_next().map(|e| (e, false)));
         if front.is_empty() {
             self.has_unstashed.set(false);
         }
@@ -1940,19 +2065,27 @@ impl<A: Actor> Context<A> {
 
 impl<A: Actor> Drop for Context<A> {
     fn drop(&mut self) {
-        // Initialization views hand back `idle_state`, `idle_generation`, and
-        // `unstashed_front` to the main `Context<A>` and leave `node_monitors`
-        // cleanup to the main context.
+        // Initialization views hand back `idle_state`, `idle_generation`,
+        // `unstashed_front`, `node_monitors`, and `intervals` to the main
+        // `Context<A>` if dropped before `adopt_init_transfer` runs; if the
+        // view outlived initialization (e.g., stored inside `A` or a detached
+        // task), clean up its local resources directly here (`ACT-B5`).
         if let Some(transfer) = self.init_transfer.take() {
             let mut guard = transfer.lock().unwrap_or_else(|p| p.into_inner());
-            guard.idle_generation = guard.idle_generation.max(self.idle_generation.get());
-            guard.idle_state = self.idle_state.borrow_mut().take();
-            guard.unstashed_front = self.unstashed_front.borrow_mut().take();
-            guard.node_monitors = self.node_monitors.borrow_mut().take();
-            guard.intervals = self.intervals.borrow_mut().take();
-            return;
+            if !guard.adopted {
+                guard.idle_generation = guard.idle_generation.max(self.idle_generation.get());
+                guard.idle_state = self.idle_state.borrow_mut().take();
+                guard.unstashed_front = self.unstashed_front.borrow_mut().take();
+                guard.node_monitors = self.node_monitors.borrow_mut().take();
+                guard.intervals = self.intervals.borrow_mut().take();
+                return;
+            }
+            drop(guard);
         }
+        self.cleanup_timers();
         self.cleanup_node_monitors();
+        let addr = self.binding.as_ref().map_or(ActorAddr::INVALID, |b| b.addr);
+        let _ = self.drain_unstashed_on_close(addr);
     }
 }
 
@@ -2047,5 +2180,78 @@ mod tests {
         t1.join().unwrap();
         cell.cancel_all_pending();
         assert_eq!(quota.active_user(), 0);
+    }
+
+    #[test]
+    fn act_b6_pop_unstashed_normal_prefers_prefetched_over_stream_batches() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        use super::{Context, StreamBatch};
+        use crate::actor::Actor;
+        use crate::id::{CodecId, ProtocolId, ProtocolVersion};
+        use crate::mailbox::{Envelope, EnvelopeBody, MessageOrigin, Priority};
+        use crate::protocol::{Payload, Protocol};
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum TestProto {
+            Val(u32),
+        }
+        impl Protocol for TestProto {
+            const PROTOCOL_ID: ProtocolId = ProtocolId::new(0xAC7B_6001);
+            const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1);
+            const WIRE_NAME: &'static str = "test.act_b6";
+            const CODEC_ID: CodecId = CodecId::RAF_BINARY;
+            type BlockingMessage = Self;
+            fn into_blocking_message(
+                payload: Payload<Self>,
+                _reply: Option<crate::request::promise::RawReplyRoute>,
+            ) -> Self::BlockingMessage {
+                match payload {
+                    Payload::Owned(v) => v,
+                    Payload::Shared(a) => (*a).clone(),
+                }
+            }
+        }
+        struct DummyActor;
+        impl Actor for DummyActor {
+            type Protocol = TestProto;
+        }
+
+        let ctx = Context::<DummyActor>::__new_test_context();
+
+        // 1. Push a stream batch (lowest priority within normal unstashed front).
+        let mut stream_items = std::collections::VecDeque::new();
+        stream_items.push_back(TestProto::Val(300));
+        ctx.push_stream_batch(StreamBatch {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            items: stream_items,
+            on_batch_done: None,
+        });
+
+        // 2. Push a prefetched normal envelope (must rank strictly ahead of stream_batches).
+        ctx.push_unstashed_normal_back([Envelope::one_way(
+            None,
+            Priority::Normal,
+            MessageOrigin::Direct,
+            Payload::Owned(TestProto::Val(200)),
+        )]);
+
+        // 3. Stage a stashed normal envelope (highest priority within normal front).
+        ctx.push_unstashed_drain([Envelope::one_way(
+            None,
+            Priority::Normal,
+            MessageOrigin::Direct,
+            Payload::Owned(TestProto::Val(100)),
+        )]);
+        ctx.flush_unstashed_staging();
+
+        let mut popped = Vec::new();
+        while let Some((env, _holds_slot)) = ctx.pop_unstashed_normal_with_slot() {
+            if let EnvelopeBody::Message(Payload::Owned(TestProto::Val(v))) = env.body {
+                popped.push(v);
+            }
+        }
+        assert_eq!(popped, vec![100, 200, 300]);
     }
 }
